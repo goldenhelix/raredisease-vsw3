@@ -1,0 +1,265 @@
+name: Call Repeat Expansions
+description: >
+  Detects pathogenic short tandem repeat (STR) expansions using ExpansionHunter,
+  then annotates the repeat loci with Stranger to add disease associations, normal
+  ranges, and pathogenic thresholds from the STRchive database.
+
+auto_generate_session_for_account: "{workspaceBot}"
+
+parameters:
+  - name: sample_name
+    label: Sample Name
+    type: string
+
+  - name: output_folder
+    label: Output Folder
+    type: directory
+    supports_location_mode: 'no_append'
+
+  - name: ref_fasta
+    label: Reference Genome
+    type: file
+    supports_location_mode: 'read_only'
+
+  - name: variant_catalog
+    label: ExpansionHunter Variant Catalog
+    type: file
+    supports_location_mode: 'read_only'
+    optional: true
+    pattern_match: ["*.json"]
+    help: "JSON variant catalog defining repeat loci to genotype. Download from https://github.com/Illumina/ExpansionHunter/tree/master/variant_catalog"
+
+agent_requirements:
+  cpu_cores: 4
+  memory_gb: 16
+
+steps:
+  - name: expansion_hunter
+    description: Genotype repeat expansions with ExpansionHunter
+    type: cmd
+    docker:
+      image: quay.io/biocontainers/expansionhunter:5.0.0--hf366f20_0
+    args:
+      - |- # shell
+        set -euo pipefail
+
+        STEP_START=$(date +%s)
+        log_dir="${output_folder}/logs"
+        mkdir -p "$log_dir"
+        log="${log_dir}/${sample_name}.repeats_expansionhunter.log"
+        > "$log"
+
+        # Resolve variant catalog: use provided file or fall back to bundled assembly-specific catalog
+        if [ -z "${variant_catalog:-}" ] || [ "$variant_catalog" = "" ] || [ ! -f "$variant_catalog" ]; then
+            echo "No variant catalog provided - using bundled catalog for assembly..."
+            case "${GH_WORKSPACE_ASSEMBLY:-}" in
+                GRCh_37*|GRCh37*)
+                    assembly_dir="grch37" ;;
+                *)
+                    assembly_dir="grch38" ;;
+            esac
+            variant_catalog="${TASK_DIR}/../.resources/eh_variant_catalog_${assembly_dir}.json"
+            if [ ! -f "$variant_catalog" ]; then
+                echo "ERROR: Bundled variant catalog not found: $variant_catalog"
+                echo "Please provide a variant_catalog JSON file or ensure .resources/ is present."
+                exit 1
+            fi
+            echo "Using bundled catalog: $variant_catalog"
+        fi
+
+        input_bam="${output_folder}/${sample_name}_dedup.bam"
+        if [ ! -f "$input_bam" ]; then
+            echo "ERROR: BAM not found: $input_bam"
+            exit 1
+        fi
+
+        echo "================================================"
+        echo "CALL REPEAT EXPANSIONS - ExpansionHunter"
+        echo "================================================"
+        echo "Start:   $(date)"
+        echo "Sample:  $sample_name"
+        echo "Input:   $input_bam ($(du -sh "$input_bam" | cut -f1))"
+        echo "Catalog: $variant_catalog"
+        echo "Output:  ${output_folder}/${sample_name}.repeats.vcf.gz"
+        echo "CPUs:    $AGENT_CPU_CORES"
+        echo "Memory:  ${AGENT_MEMORY_GB}GB"
+        echo "Log:     $log"
+        echo "================================================"
+
+        workdir="/scratch/${sample_name}_expansionhunter_${RANDOM}"
+        mkdir -p "$workdir"
+        cd "$workdir"
+
+        cp "$input_bam" ./${sample_name}.bam
+        cp "${input_bam}.bai" ./${sample_name}.bam.bai
+        cp "$ref_fasta" ./ref.fasta
+        cp "${ref_fasta}.fai" ./ref.fasta.fai
+        cp "$variant_catalog" ./variant_catalog.json
+
+        # Look up sample sex from workspace sample catalog
+        echo "Querying sample catalog for sex of '$sample_name'..."
+        sex=$(gautil client catalog-export SampleCatalog Sample:eq:"$sample_name" --fields="Sex" 2>/dev/null | tail -n 1 | tr -d '\r\n\t ' || true)
+        if [ -z "$sex" ]; then
+            echo "Sex not found in catalog - defaulting to 'female' (conservative)."
+            sex="female"
+        else
+            echo "Sex from catalog: $sex"
+        fi
+
+        # Map sex to ExpansionHunter format
+        case "${sex,,}" in
+            male)   eh_sex="male" ;;
+            female) eh_sex="female" ;;
+            *)      eh_sex="female" ;;  # default to female (conservative)
+        esac
+
+        echo "Running ExpansionHunter (sex: $eh_sex)..."
+        ExpansionHunter \
+            --reads ./${sample_name}.bam \
+            --reference ./ref.fasta \
+            --variant-catalog ./variant_catalog.json \
+            --output-prefix ./${sample_name}.repeats \
+            --sex "$eh_sex" >> "$log" 2>&1 \
+            || { echo "ERROR: ExpansionHunter failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+
+        # Compress VCF
+        bgzip ./${sample_name}.repeats.vcf
+        tabix -p vcf ./${sample_name}.repeats.vcf.gz
+
+        repeat_count=$(zcat ./${sample_name}.repeats.vcf.gz | grep -vc '^#' || true)
+        echo "ExpansionHunter complete. Repeat loci genotyped: $repeat_count"
+
+        cp ./${sample_name}.repeats.vcf.gz "${output_folder}/${sample_name}.repeats.vcf.gz"
+        cp ./${sample_name}.repeats.vcf.gz.tbi "${output_folder}/${sample_name}.repeats.vcf.gz.tbi"
+        cp ./${sample_name}.repeats.json "${output_folder}/${sample_name}.repeats.json" 2>/dev/null || true
+
+        cd /
+        rm -rf "$workdir"
+
+        STEP_END=$(date +%s)
+        elapsed=$(( STEP_END - STEP_START ))
+        echo "Step 1 complete in $(( elapsed / 60 ))m $(( elapsed % 60 ))s (ExpansionHunter)."
+
+  - name: stranger_annotate
+    description: Annotate repeat loci with Stranger (disease associations and thresholds)
+    type: cmd
+    docker:
+      image: quay.io/biocontainers/stranger:0.8.1--pyh5e36f6f_0
+    args:
+      - |- # shell
+        set -euo pipefail
+
+        STEP_START=$(date +%s)
+        log_dir="${output_folder}/logs"
+        mkdir -p "$log_dir"
+        log="${log_dir}/${sample_name}.repeats_stranger.log"
+        > "$log"
+
+        repeat_vcf="${output_folder}/${sample_name}.repeats.vcf.gz"
+        if [ ! -f "$repeat_vcf" ]; then
+            echo "ERROR: ExpansionHunter VCF not found: $repeat_vcf"
+            exit 1
+        fi
+
+        echo "================================================"
+        echo "CALL REPEAT EXPANSIONS - Step 2: Stranger"
+        echo "================================================"
+        echo "Start:   $(date)"
+        echo "Sample:  $sample_name"
+        echo "Input:   $repeat_vcf ($(du -sh "$repeat_vcf" | cut -f1))"
+        echo "Output:  ${output_folder}/${sample_name}.repeats.annotated.vcf.gz"
+        echo "Log:     $log"
+        echo "================================================"
+
+        workdir="/scratch/${sample_name}_stranger_${RANDOM}"
+        mkdir -p "$workdir"
+        cd "$workdir"
+
+        cp "$repeat_vcf" ./repeats.vcf.gz
+        cp "${repeat_vcf}.tbi" ./repeats.vcf.gz.tbi
+
+        echo "Annotating with Stranger..."
+        stranger ./repeats.vcf.gz > ./${sample_name}.repeats.annotated.vcf 2>> "$log" \
+            || { echo "ERROR: Stranger failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+
+        annotated_count=$(grep -vc '^#' ./${sample_name}.repeats.annotated.vcf || true)
+        echo "Stranger complete. Annotated loci: $annotated_count"
+
+        # Save uncompressed output as temp; bgzip+tabix done in next step (mulled container)
+        cp ./${sample_name}.repeats.annotated.vcf "${output_folder}/${sample_name}._tmp_repeats.annotated.vcf"
+
+        cd /
+        rm -rf "$workdir"
+
+        STEP_END=$(date +%s)
+        elapsed=$(( STEP_END - STEP_START ))
+        echo "Step 2 complete in $(( elapsed / 60 ))m $(( elapsed % 60 ))s (Stranger). Compressing in next step."
+
+  # ---- Step 3: Compress Stranger output (bgzip+tabix not in stranger container) ----
+  - name: stranger_compress
+    description: Compress and index Stranger-annotated VCF with bgzip and tabix
+    type: cmd
+    docker:
+      image: quay.io/biocontainers/mulled-v2-e5d375990341c5aef3c9aff74f96f66f65375ef6:2d15960ccea84e249a150b7f5d4db3a42fc2d6c3-0
+    args:
+      - |- # shell
+        set -euo pipefail
+
+        STEP_START=$(date +%s)
+        log_dir="${output_folder}/logs"
+        mkdir -p "$log_dir"
+        log="${log_dir}/${sample_name}.repeats_stranger_compress.log"
+        > "$log"
+
+        tmp_vcf="${output_folder}/${sample_name}._tmp_repeats.annotated.vcf"
+        if [ ! -f "$tmp_vcf" ]; then
+            echo "ERROR: Stranger temp VCF not found: $tmp_vcf"
+            exit 1
+        fi
+
+        workdir="/scratch/${sample_name}_stranger_compress_${RANDOM}"
+        mkdir -p "$workdir"
+        cd "$workdir"
+
+        cp "$tmp_vcf" ./${sample_name}.repeats.annotated.vcf
+
+        bgzip ./${sample_name}.repeats.annotated.vcf
+        tabix -p vcf ./${sample_name}.repeats.annotated.vcf.gz
+
+        cp ./${sample_name}.repeats.annotated.vcf.gz "${output_folder}/${sample_name}.repeats.annotated.vcf.gz"
+        cp ./${sample_name}.repeats.annotated.vcf.gz.tbi "${output_folder}/${sample_name}.repeats.annotated.vcf.gz.tbi"
+
+        # Remove temp files (annotated VCF temp + raw unannotated VCF; annotated version supersedes it)
+        rm -f "$tmp_vcf"
+        rm -f "${output_folder}/${sample_name}.repeats.vcf.gz" "${output_folder}/${sample_name}.repeats.vcf.gz.tbi"
+
+        cd /
+        rm -rf "$workdir"
+
+        STEP_END=$(date +%s)
+        elapsed=$(( STEP_END - STEP_START ))
+
+        echo "================================================"
+        echo "CALL REPEAT EXPANSIONS COMPLETE"
+        echo "Step 3 complete in $(( elapsed / 60 ))m $(( elapsed % 60 ))s"
+        echo "Output: ${output_folder}/${sample_name}.repeats.annotated.vcf.gz"
+        echo "================================================"
+
+  # ---- Step 4: Register output with VSPipeline (base agent - python3 always available) ----
+  - name: register_vspipeline
+    description: Register repeat expansion VCF with VSPipeline
+    type: cmd
+    args:
+      - |- # shell
+        set -euo pipefail
+
+        python3 "${TASK_DIR}/vspipeline-resources/vspipeline_utilities.py" update-vspipeline-json \
+            --input_dir "$output_folder" \
+            --sample "$sample_name" \
+            --file "${output_folder}/${sample_name}.repeats.annotated.vcf.gz" \
+            --file_type bnd \
+            --task_name repeats \
+            --scratch_dir "/scratch" || \
+            { echo "Warning: Failed to update vspipeline_inputs.json, continuing..."; }
+
+        echo "VSPipeline inputs registered for $sample_name (repeats)"

@@ -1,0 +1,287 @@
+name: Call MT SNVs
+description: >
+  Calls mitochondrial SNVs using GATK Mutect2 in mitochondria-mode on both the standard and
+  shifted MT BAMs independently. The dual-alignment strategy reduces false positives near the
+  MT D-loop region (positions ~16024-577) which straddles the conventional start position of
+  the reference sequence. After calling: filters with FilterMutectCalls, lifts over the shifted
+  VCF back to standard coordinates (Picard LiftoverVcf), merges the two VCFs, splits
+  multiallelics, removes duplicates, and filters to PASS variants.
+  Output: ${sample_name}.mt.snvs.vcf.gz
+
+auto_generate_session_for_account: "{workspaceBot}"
+
+parameters:
+  - name: sample_name
+    label: Sample Name
+    type: string
+
+  - name: output_folder
+    label: Output Folder
+    type: directory
+    supports_location_mode: 'no_append'
+
+  - name: mito_name
+    label: MT Contig Name
+    type: string
+    value: "chrM"
+
+agent_requirements:
+  cpu_cores: 4
+  memory_gb: 16
+
+steps:
+  - name: call_and_postprocess_mt_snvs
+    description: Run Mutect2 on both MT BAMs, filter, liftover, merge, and normalize
+    type: cmd
+    docker:
+      image: docker.io/broadinstitute/gatk:4.6.0.0
+    args:
+      - |- # shell
+        set -euo pipefail
+
+        STEP_START=$(date +%s)
+        log_dir="${output_folder}/logs"
+        mkdir -p "$log_dir"
+        log="${log_dir}/${sample_name}.mito_mutect2.log"
+        > "$log"
+
+        mt_refs_dir="${output_folder}/mt_refs"
+        mt_bam="${output_folder}/${sample_name}.mt.bam"
+        mt_shift_bam="${output_folder}/${sample_name}.mt_shift.bam"
+
+        for f in "$mt_bam" "$mt_shift_bam"; do
+            if [ ! -f "$f" ]; then
+                echo "ERROR: MT BAM not found: $f"
+                exit 1
+            fi
+        done
+
+        echo "================================================"
+        echo "CALL MT SNVs"
+        echo "================================================"
+        echo "Start:     $(date)"
+        echo "Sample:    $sample_name"
+        echo "MT contig: $mito_name"
+        echo "MT BAM:    $mt_bam ($(du -sh "$mt_bam" | cut -f1))"
+        echo "Output:    ${output_folder}/${sample_name}.mt_snvs.vcf.gz"
+        echo "CPUs:      $AGENT_CPU_CORES"
+        echo "Memory:    ${AGENT_MEMORY_GB}GB"
+        echo "Log:       $log"
+        echo "================================================"
+
+        workdir="/scratch/${sample_name}_call_mt_${RANDOM}"
+        mkdir -p "$workdir"
+        cd "$workdir"
+
+        # Copy inputs
+        cp "$mt_bam" ./mt.bam
+        cp "${mt_bam}.bai" ./mt.bam.bai
+        cp "$mt_shift_bam" ./mt_shift.bam
+        cp "${mt_shift_bam}.bai" ./mt_shift.bam.bai
+        cp "${mt_refs_dir}/mt.fasta" ./mt.fasta
+        cp "${mt_refs_dir}/mt.fasta.fai" ./mt.fasta.fai
+        cp "${mt_refs_dir}/mt.dict" ./mt.dict
+        cp "${mt_refs_dir}/mt_shift.fasta" ./mt_shift.fasta
+        cp "${mt_refs_dir}/mt_shift.fasta.fai" ./mt_shift.fasta.fai
+        cp "${mt_refs_dir}/mt_shift.dict" ./mt_shift.dict
+        cp "${mt_refs_dir}/mt_shift.chain" ./mt_shift.chain
+
+        gatk_mem="$(( (AGENT_MEMORY_GB - 4) * 1024 ))"
+        echo "GATK memory: ${gatk_mem}MB"
+
+        # ================================================
+        # STEP A: Call SNVs on standard MT BAM
+        # ================================================
+        echo "--- STEP A: Mutect2 on standard MT ---"
+        gatk --java-options "-Xmx${gatk_mem}M -XX:-UsePerfData" Mutect2 \
+            -R ./mt.fasta \
+            -I ./mt.bam \
+            -O ./mt_raw.vcf.gz \
+            --mitochondria-mode \
+            -L "$mito_name" \
+            --tmp-dir . >> "$log" 2>&1 \
+            || { echo "ERROR: Mutect2 (standard MT) failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+
+        echo "Raw MT variants: $(zcat ./mt_raw.vcf.gz | grep -vc '^#' || true)"
+
+        # Filter Mutect2 calls
+        echo "Filtering standard MT calls..."
+        gatk --java-options "-Xmx${gatk_mem}M -XX:-UsePerfData" FilterMutectCalls \
+            -R ./mt.fasta \
+            -V ./mt_raw.vcf.gz \
+            -O ./mt_filtered.vcf.gz \
+            --mitochondria-mode \
+            --tmp-dir . >> "$log" 2>&1 \
+            || { echo "ERROR: FilterMutectCalls (standard MT) failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+
+        # ================================================
+        # STEP C: Call SNVs on shifted MT BAM
+        # ================================================
+        echo "--- STEP C: Mutect2 on shifted MT ---"
+        gatk --java-options "-Xmx${gatk_mem}M -XX:-UsePerfData" Mutect2 \
+            -R ./mt_shift.fasta \
+            -I ./mt_shift.bam \
+            -O ./mt_shift_raw.vcf.gz \
+            --mitochondria-mode \
+            -L "$mito_name" \
+            --tmp-dir . >> "$log" 2>&1 \
+            || { echo "ERROR: Mutect2 (shifted MT) failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+
+        echo "Raw shifted MT variants: $(zcat ./mt_shift_raw.vcf.gz | grep -vc '^#' || true)"
+
+        echo "Filtering shifted MT calls..."
+        gatk --java-options "-Xmx${gatk_mem}M -XX:-UsePerfData" FilterMutectCalls \
+            -R ./mt_shift.fasta \
+            -V ./mt_shift_raw.vcf.gz \
+            -O ./mt_shift_filtered.vcf.gz \
+            --mitochondria-mode \
+            --tmp-dir . >> "$log" 2>&1 \
+            || { echo "ERROR: FilterMutectCalls (shifted MT) failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+
+        # ================================================
+        # STEP D: Liftover shifted VCF back to standard MT
+        # ================================================
+        echo "--- STEP D: LiftoverVcf ---"
+        gatk --java-options "-Xmx${gatk_mem}M -XX:-UsePerfData" LiftoverVcf \
+            -I ./mt_shift_filtered.vcf.gz \
+            -O ./mt_shift_lifted.vcf.gz \
+            --REJECT ./mt_shift_rejected.vcf \
+            --CHAIN ./mt_shift.chain \
+            --REFERENCE_SEQUENCE ./mt.fasta \
+            --RECOVER_SWAPPED_REF_ALT true \
+            --WARN_ON_MISSING_CONTIG true \
+            --TMP_DIR . >> "$log" 2>&1 \
+            || { echo "ERROR: LiftoverVcf failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+
+        lifted_count=$(zcat ./mt_shift_lifted.vcf.gz 2>/dev/null | grep -vc '^#' || echo "0")
+        rejected_count=$(grep -v '^#' ./mt_shift_rejected.vcf 2>/dev/null | wc -l || echo "0")
+        echo "Liftover: $lifted_count lifted, $rejected_count rejected"
+
+        # ================================================
+        # STEP E: Merge standard + lifted-shifted VCFs
+        # ================================================
+        echo "--- STEP E: MergeVcfs ---"
+        gatk --java-options "-Xmx${gatk_mem}M -XX:-UsePerfData" MergeVcfs \
+            -I ./mt_filtered.vcf.gz \
+            -I ./mt_shift_lifted.vcf.gz \
+            -O ./mt_merged.vcf.gz \
+            --TMP_DIR . >> "$log" 2>&1 \
+            || { echo "ERROR: MergeVcfs failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+
+        echo "Merged variants: $(zcat ./mt_merged.vcf.gz | grep -vc '^#' || true)"
+
+        # Save merged VCF as temp; normalization (bcftools not in GATK container) done in next step
+        cp ./mt_merged.vcf.gz "${output_folder}/${sample_name}._tmp_mt_merged.vcf.gz"
+        cp ./mt_merged.vcf.gz.tbi "${output_folder}/${sample_name}._tmp_mt_merged.vcf.gz.tbi"
+
+        cd /
+        rm -rf "$workdir"
+
+        STEP_END=$(date +%s)
+        elapsed=$(( STEP_END - STEP_START ))
+        echo "Step 1 complete in $(( elapsed / 60 ))m $(( elapsed % 60 ))s (Mutect2 + MergeVcfs). Normalizing in next step."
+
+  # ---- Step 2: Normalize MT VCF (base agent image has bcftools) ----
+  - name: normalize_mt_snvs
+    description: Normalize, deduplicate and filter MT SNV VCF with bcftools
+    type: cmd
+    args:
+      - |- # shell
+        set -euo pipefail
+
+        STEP_START=$(date +%s)
+        log_dir="${output_folder}/logs"
+        mkdir -p "$log_dir"
+        log="${log_dir}/${sample_name}.mito_normalize.log"
+        > "$log"
+
+        merged_vcf="${output_folder}/${sample_name}._tmp_mt_merged.vcf.gz"
+        if [ ! -f "$merged_vcf" ]; then
+            echo "ERROR: Merged MT VCF not found: $merged_vcf"
+            exit 1
+        fi
+
+        mt_fasta="${output_folder}/mt_refs/mt.fasta"
+
+        echo "================================================"
+        echo "CALL MT SNVs - Step 2: Normalize"
+        echo "================================================"
+        echo "Start:   $(date)"
+        echo "Sample:  $sample_name"
+        echo "Input:   $merged_vcf ($(du -sh "$merged_vcf" | cut -f1))"
+        echo "Output:  ${output_folder}/${sample_name}.mt_snvs.vcf.gz"
+        echo "Log:     $log"
+        echo "================================================"
+
+        workdir="/scratch/${sample_name}_mt_normalize_${RANDOM}"
+        mkdir -p "$workdir"
+        cd "$workdir"
+
+        cp "$merged_vcf" ./mt_merged.vcf.gz
+        cp "${merged_vcf}.tbi" ./mt_merged.vcf.gz.tbi
+        cp "$mt_fasta" ./mt.fasta
+        cp "${mt_fasta}.fai" ./mt.fasta.fai
+
+        # Split multiallelic sites
+        echo "Splitting multiallelics..." 2>> "$log"
+        bcftools norm \
+            --output-type z \
+            --multiallelics -both \
+            --fasta-ref ./mt.fasta \
+            ./mt_merged.vcf.gz \
+            > ./mt_split.vcf.gz 2>> "$log" \
+            || { echo "ERROR: bcftools norm (split) failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+        bcftools index -t ./mt_split.vcf.gz 2>> "$log"
+
+        # Remove duplicate entries (from merging same variants called in both runs)
+        echo "Removing duplicates..." 2>> "$log"
+        bcftools norm \
+            --output-type z \
+            --rm-dup none \
+            ./mt_split.vcf.gz \
+            > ./mt_dedup.vcf.gz 2>> "$log" \
+            || { echo "ERROR: bcftools norm (rm-dup) failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+        bcftools index -t ./mt_dedup.vcf.gz 2>> "$log"
+
+        # Filter to PASS variants only
+        echo "Filtering to PASS variants..." 2>> "$log"
+        bcftools view \
+            --output-type z \
+            --include 'FILTER="PASS"' \
+            ./mt_dedup.vcf.gz \
+            > ./${sample_name}.mt_snvs.vcf.gz 2>> "$log" \
+            || { echo "ERROR: bcftools view (PASS filter) failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+        bcftools index -t ./${sample_name}.mt_snvs.vcf.gz 2>> "$log"
+
+        final_count=$(zcat ./${sample_name}.mt_snvs.vcf.gz | grep -vc '^#' || true)
+        echo "Final PASS MT variants: $final_count"
+
+        cp ./${sample_name}.mt_snvs.vcf.gz "${output_folder}/${sample_name}.mt_snvs.vcf.gz"
+        cp ./${sample_name}.mt_snvs.vcf.gz.tbi "${output_folder}/${sample_name}.mt_snvs.vcf.gz.tbi"
+
+        # Register output with VSPipeline
+        python3 "${TASK_DIR}/../vspipeline-resources/vspipeline_utilities.py" update-vspipeline-json \
+            --input_dir "$output_folder" \
+            --sample "$sample_name" \
+            --file "${output_folder}/${sample_name}.mt_snvs.vcf.gz" \
+            --file_type multiverse \
+            --task_name mt_snvs \
+            --scratch_dir "$workdir" || \
+            { echo "Warning: Failed to update vspipeline_inputs.json, continuing..."; }
+
+        # Remove temp files: merged VCF + shifted BAM (consumed by Mutect2, not needed downstream)
+        rm -f "$merged_vcf" "${merged_vcf}.tbi"
+        rm -f "${output_folder}/${sample_name}.mt_shift.bam" "${output_folder}/${sample_name}.mt_shift.bam.bai"
+
+        cd /
+        rm -rf "$workdir"
+
+        STEP_END=$(date +%s)
+        elapsed=$(( STEP_END - STEP_START ))
+
+        echo "================================================"
+        echo "CALL MT SNVs COMPLETE"
+        echo "Step 2 complete in $(( elapsed / 60 ))m $(( elapsed % 60 ))s"
+        echo "Output: ${output_folder}/${sample_name}.mt_snvs.vcf.gz"
+        echo "PASS variants: $final_count"
+        echo "================================================"

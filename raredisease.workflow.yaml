@@ -1,0 +1,461 @@
+name: nf-core Rare Disease (WGS)
+description: >
+  Whole-genome sequencing analysis pipeline for rare Mendelian disease diagnosis.
+  Performs read alignment, BAM QC, nuclear SNV/indel calling (DeepVariant + GLnexus),
+  structural variant calling (Manta), repeat expansion detection (ExpansionHunter),
+  and mitochondrial variant calling (GATK Mutect2, shifted-MT strategy).
+  Supports processing multiple samples in parallel from a single input folder.
+  Adapted from nf-core/raredisease v2.6.0. Annotation is not included — use the
+  platform's built-in variant annotation tools on the output VCFs.
+
+selected_requirements_configuration: Default
+requirements_configurations:
+  - name: Small
+    description: For targeted gene panels or single chromosomes (32 GB memory)
+  - name: Default
+    description: For typical WGS samples ~30x coverage (64 GB memory)
+  - name: Large
+    description: For high-coverage WGS or large samples >50x (128 GB memory)
+
+stages:
+
+  # ===========================================================
+  # STAGE 1: PREPARE DIRECTORIES
+  # Creates shared output folder; validates reference genome.
+  # ===========================================================
+  - name: Prepare Directories
+    description: Create output directory, validate reference genome, and write shared parameters to result.env
+    task_path: tasks/prepare_directories.task.yaml
+    depends_on: []
+
+    task_parameters:
+      - name: input_folder
+        label: Input Folder (FASTQs)
+        type: directory
+        supports_location_mode: 'read_only'
+        help: "Folder containing paired FASTQ files named *_R1.fastq.gz / *_R2.fastq.gz. Each sample is processed in parallel."
+
+      - name: folder_name
+        label: Output Folder Name
+        type: string
+        optional: true
+        help: "Name of the output subfolder. Defaults to the name of the input folder."
+
+      - name: base_output_folder
+        label: Output Folder
+        type: directory
+        supports_location_mode: 'no_append'
+        persist_key: "raredisease.base_output_folder"
+
+      - name: ref_fasta
+        label: Reference Genome (FASTA)
+        type: file
+        supports_location_mode: 'read_only'
+        optional: true
+        pattern_match: ["*.fa", "*.fasta", "*.fa.gz", "*.fasta.gz"]
+        persist_key: "raredisease.ref_fasta"
+        help: "Reference genome FASTA. If not provided, the workspace default reference is used (requires the Download Genomic Reference task)."
+
+  # ===========================================================
+  # STAGE 2: ALIGN READS
+  # Globs R1 FASTQs from input folder → one job per sample.
+  # Produces {sample_name}_dedup.bam for each sample.
+  # ===========================================================
+  - name: Align Reads
+    description: >
+      Align FASTQ reads to the reference genome using BWA-MEM2, then mark PCR duplicates
+      with Picard MarkDuplicates. One job is launched per sample found in the input folder.
+      FASTQ files must follow the naming convention: {sample_name}_{suffix}_R1.fastq.gz /
+      {sample_name}_{suffix}_R2.fastq.gz, where the sample name is everything before the
+      first underscore (e.g. NA12878_S1_R1.fastq.gz → sample name NA12878).
+    task_path: tasks/align_reads.task.yaml
+    depends_on:
+      - Prepare Directories
+
+    glob_parameter:
+      label: FASTQ Folder
+      path:
+        type: stage
+        stage: Prepare Directories
+        parameter: input_folder
+      glob_ex: '**/*_*_R1.f*q.gz'
+      output_parameters:
+        - task_parameter_name: fastq_r1
+          expression: '${0}'
+        - task_parameter_name: sample_name
+          expression: '${2}'
+        - task_parameter_name: fastq_r2
+          expression: '${file_directory}/${2}_${3}_R2.f${4}q.gz'
+
+    task_parameters:
+      - name: output_folder
+        label: Output Folder
+        type: stage
+        stage: Prepare Directories
+        stage_parameter_expression: "${output_folder}"
+
+      - name: ref_fasta
+        label: Reference Genome
+        type: stage
+        stage: Prepare Directories
+        stage_parameter_expression: "${ref_fasta}"
+
+      - name: bwamem2_index
+        label: BWA-MEM2 Index Directory
+        type: directory
+        supports_location_mode: 'read_only'
+        optional: true
+        persist_key: "raredisease.bwamem2_index"
+        help: "Pre-built BWA-MEM2 index directory. If not provided, the index will be built from the reference FASTA (~30 min for human genome)."
+        group: "Advanced Options"
+
+  # ===========================================================
+  # STAGE 3: BAM QC (optional)
+  # Runs in parallel with downstream variant calling.
+  # ===========================================================
+  - name: BAM QC
+    description: Calculate alignment statistics (mosdepth coverage, Picard metrics, qualimap BAM QC)
+    task_path: tasks/qc_bam.task.yaml
+    run_step: optional_default_run
+    depends_on:
+      - Align Reads
+
+    glob_parameter:
+      label: Output Folder
+      path:
+        type: stage
+        stage: Prepare Directories
+        parameter_expression: "${output_folder}"
+      glob_ex: '**/*_dedup.bam'
+      output_parameters:
+        - task_parameter_name: sample_name
+          expression: '${2}'
+
+    task_parameters:
+      - name: output_folder
+        label: Output Folder
+        type: stage
+        stage: Prepare Directories
+        stage_parameter_expression: "${output_folder}"
+
+      - name: ref_fasta
+        label: Reference Genome
+        type: stage
+        stage: Prepare Directories
+        stage_parameter_expression: "${ref_fasta}"
+
+  # ===========================================================
+  # STAGE 4: PREPARE MT REFERENCES
+  # Runs once (shared across all samples).
+  # Runs in parallel with Align Reads.
+  # ===========================================================
+  - name: Prepare MT References
+    description: >
+      Extract mitochondrial FASTA from genome reference, create shifted MT reference
+      (GATK ShiftFasta strategy to reduce D-loop artifacts), and build BWA-MEM2 indices
+      for both standard and shifted MT references.
+    task_path: tasks/mito/prepare_mito_refs.task.yaml
+    depends_on:
+      - Prepare Directories
+
+    task_parameters:
+      - name: output_folder
+        label: Output Folder
+        type: stage
+        stage: Prepare Directories
+        stage_parameter_expression: "${output_folder}"
+
+      - name: ref_fasta
+        label: Reference Genome
+        type: stage
+        stage: Prepare Directories
+        stage_parameter_expression: "${ref_fasta}"
+
+      - name: mito_name
+        label: MT Contig Name
+        type: stage
+        stage: Prepare Directories
+        stage_parameter_expression: "${mito_name}"
+
+  # ===========================================================
+  # STAGE 5: EXTRACT AND ALIGN MT READS
+  # One job per sample (globs _dedup.bam files).
+  # Depends on both Align Reads and Prepare MT References.
+  # ===========================================================
+  - name: Extract and Align MT Reads
+    description: >
+      Extract chrM reads from each genome BAM, realign to standard and shifted MT references
+      using BWA-MEM2, and mark duplicates. The dual-alignment strategy reduces variant calling
+      artifacts near the MT D-loop region.
+    task_path: tasks/mito/align_mito.task.yaml
+    depends_on:
+      - Align Reads
+      - Prepare MT References
+
+    glob_parameter:
+      label: Output Folder
+      path:
+        type: stage
+        stage: Prepare Directories
+        parameter_expression: "${output_folder}"
+      glob_ex: '**/*_dedup.bam'
+      output_parameters:
+        - task_parameter_name: genome_bam
+          expression: '${0}'
+        - task_parameter_name: sample_name
+          expression: '${2}'
+
+    task_parameters:
+      - name: output_folder
+        label: Output Folder
+        type: stage
+        stage: Prepare Directories
+        stage_parameter_expression: "${output_folder}"
+
+      - name: mito_name
+        label: MT Contig Name
+        type: stage
+        stage: Prepare Directories
+        stage_parameter_expression: "${mito_name}"
+
+      - name: mt_subsample_target_depth
+        label: MT Subsampling Target Depth
+        type: integer
+        value: "150"
+        help: "Target read depth for MT subsampling. High MT depth (>500x) can slow Mutect2. Set to 0 to skip."
+        group: "Advanced Options"
+
+  # ===========================================================
+  # STAGE 6: CALL NUCLEAR SNVs (DeepVariant + GLnexus)
+  # One job per sample (globs _dedup.bam files).
+  # ===========================================================
+  - name: Call Nuclear SNVs
+    description: >
+      Call germline SNVs and small indels using DeepVariant (WGS model), then joint-genotype
+      (single-sample) with GLnexus and normalize the output VCF. MT variants are excluded
+      from this VCF (handled separately).
+    task_path: tasks/call_snvs.task.yaml
+    depends_on:
+      - Align Reads
+
+    glob_parameter:
+      label: Output Folder
+      path:
+        type: stage
+        stage: Prepare Directories
+        parameter_expression: "${output_folder}"
+      glob_ex: '**/*_dedup.bam'
+      output_parameters:
+        - task_parameter_name: sample_name
+          expression: '${2}'
+
+    task_parameters:
+      - name: output_folder
+        label: Output Folder
+        type: stage
+        stage: Prepare Directories
+        stage_parameter_expression: "${output_folder}"
+
+      - name: ref_fasta
+        label: Reference Genome
+        type: stage
+        stage: Prepare Directories
+        stage_parameter_expression: "${ref_fasta}"
+
+      - name: genome_build
+        label: Genome Build
+        type: stage
+        stage: Prepare Directories
+        stage_parameter_expression: "${genome_build}"
+
+      - name: mito_name
+        label: MT Contig Name
+        type: stage
+        stage: Prepare Directories
+        stage_parameter_expression: "${mito_name}"
+
+  # ===========================================================
+  # STAGE 7: CALL MT SNVs (GATK Mutect2 shifted-MT strategy)
+  # One job per sample (globs .mt.bam files).
+  # ===========================================================
+  - name: Call MT SNVs
+    description: >
+      Call mitochondrial SNVs using GATK Mutect2 in mitochondria-mode on both standard
+      and shifted MT alignments, filter calls, liftover shifted variants, and merge.
+    task_path: tasks/mito/call_mito_snvs.task.yaml
+    depends_on:
+      - Extract and Align MT Reads
+
+    glob_parameter:
+      label: Output Folder
+      path:
+        type: stage
+        stage: Prepare Directories
+        parameter_expression: "${output_folder}"
+      glob_ex: '**/*.mt.bam'
+      output_parameters:
+        - task_parameter_name: sample_name
+          expression: '${2}'
+
+    task_parameters:
+      - name: output_folder
+        label: Output Folder
+        type: stage
+        stage: Prepare Directories
+        stage_parameter_expression: "${output_folder}"
+
+      - name: mito_name
+        label: MT Contig Name
+        type: stage
+        stage: Prepare Directories
+        stage_parameter_expression: "${mito_name}"
+
+  # ===========================================================
+  # STAGE 8: CALL SVs (Manta, optional)
+  # One job per sample (globs _dedup.bam files).
+  # ===========================================================
+  - name: Call SVs
+    description: Call structural variants (deletions, insertions, inversions, translocations) using Manta
+    task_path: tasks/call_svs.task.yaml
+    run_step: optional_default_run
+    depends_on:
+      - Align Reads
+
+    glob_parameter:
+      label: Output Folder
+      path:
+        type: stage
+        stage: Prepare Directories
+        parameter_expression: "${output_folder}"
+      glob_ex: '**/*_dedup.bam'
+      output_parameters:
+        - task_parameter_name: sample_name
+          expression: '${2}'
+
+    task_parameters:
+      - name: output_folder
+        label: Output Folder
+        type: stage
+        stage: Prepare Directories
+        stage_parameter_expression: "${output_folder}"
+
+      - name: ref_fasta
+        label: Reference Genome
+        type: stage
+        stage: Prepare Directories
+        stage_parameter_expression: "${ref_fasta}"
+
+  # ===========================================================
+  # STAGE 9: CALL REPEAT EXPANSIONS (ExpansionHunter, optional)
+  # One job per sample (globs _dedup.bam files).
+  # ===========================================================
+  - name: Call Repeat Expansions
+    description: Detect pathogenic short tandem repeat (STR) expansions using ExpansionHunter and annotate with Stranger
+    task_path: tasks/call_repeat_expansions.task.yaml
+    run_step: optional_default_skip
+    depends_on:
+      - Align Reads
+
+    glob_parameter:
+      label: Output Folder
+      path:
+        type: stage
+        stage: Prepare Directories
+        parameter_expression: "${output_folder}"
+      glob_ex: '**/*_dedup.bam'
+      output_parameters:
+        - task_parameter_name: sample_name
+          expression: '${2}'
+
+    task_parameters:
+      - name: output_folder
+        label: Output Folder
+        type: stage
+        stage: Prepare Directories
+        stage_parameter_expression: "${output_folder}"
+
+      - name: ref_fasta
+        label: Reference Genome
+        type: stage
+        stage: Prepare Directories
+        stage_parameter_expression: "${ref_fasta}"
+
+      - name: variant_catalog
+        label: ExpansionHunter Variant Catalog
+        type: file
+        supports_location_mode: 'read_only'
+        optional: true
+        pattern_match: ["*.json"]
+        persist_key: "raredisease.variant_catalog"
+        help: "JSON catalog defining repeat loci. Download from https://github.com/Illumina/ExpansionHunter/tree/master/variant_catalog"
+
+  # ===========================================================
+  # STAGE 10: GENERATE VSBATCH FILE (optional)
+  # Collects per-sample vspipeline_inputs.json files from the
+  # output folder and generates .vsbatch files for VSPipeline.
+  # ===========================================================
+  - name: Generate VSBatch File for VSPipeline
+    description: >
+      Collect per-sample variant output files and generate VSBatch files for creating VarSeq
+      projects. Requires that one or more calling stages (Call Nuclear SNVs, Call MT SNVs,
+      Call SVs, Call Repeat Expansions) have run and registered their outputs.
+    task_path: tasks/vspipeline-resources/generate_vsbatch.task.yaml
+    run_step: optional_default_skip
+    depends_on:
+      - Call Nuclear SNVs
+      - Call MT SNVs
+      - Call SVs
+      - Call Repeat Expansions
+
+    task_parameters:
+      - name: input_folder
+        label: Input Folder
+        type: stage
+        stage: Prepare Directories
+        stage_parameter_expression: "${output_folder}"
+
+      - name: vsproject_template
+        label: VarSeq Project Template
+        type: file
+        supports_location_mode: 'read_only'
+        path: AppData/VarSeq/User Data/ProjectTemplates/
+        value: "AppData/VarSeq/User Data/ProjectTemplates/Rare Disease WGS GRCh38.vsproject-template"
+        persist_key: "raredisease.vsproject_template"
+        help: "VarSeq project template to use. Run install.sh to install the bundled template."
+
+      - name: overwrite_project
+        label: Overwrite Existing VarSeq Projects
+        type: boolean
+        value: "true"
+        help: "If enabled, existing VarSeq projects with the same name will be overwritten."
+
+      - name: cohort
+        label: Cohort Mode
+        type: boolean
+        value: "false"
+        help: "If enabled, all samples will be placed into a single cohort group instead of grouping by family relationships."
+
+  # ===========================================================
+  # STAGE 11: CREATE VARSEQ PROJECT (optional)
+  # Runs vspipeline for each .vsbatch file produced by stage 10.
+  # ===========================================================
+  - name: Create VarSeq Project with VSPipeline
+    description: >
+      Create VarSeq projects from VSBatch files using VSPipeline. One project is created
+      per sample or family group.
+    task_path: tasks/vspipeline-resources/vspipeline.task.yaml
+    run_step: optional_default_skip
+    depends_on:
+      - Generate VSBatch File for VSPipeline
+
+    glob_parameter:
+      label: Input Folder
+      path:
+        type: stage
+        stage: Generate VSBatch File for VSPipeline
+        parameter: input_folder
+      glob_ex: '**/*.vsbatch'
+      output_parameters:
+        - task_parameter_name: vsbatch_file
+          expression: '${0}'
+

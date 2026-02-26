@@ -1,0 +1,252 @@
+name: Call SVs
+description: >
+  Calls germline structural variants (deletions, insertions, inversions, duplications,
+  translocations) using Manta. Filters the output to PASS variants only.
+
+auto_generate_session_for_account: "{workspaceBot}"
+
+parameters:
+  - name: sample_name
+    label: Sample Name
+    type: string
+
+  - name: output_folder
+    label: Output Folder
+    type: directory
+    supports_location_mode: 'no_append'
+
+  - name: ref_fasta
+    label: Reference Genome
+    type: file
+    supports_location_mode: 'read_only'
+
+  - name: target_bed
+    label: Target BED (WES only)
+    type: file
+    supports_location_mode: 'read_only'
+    optional: true
+    pattern_match: ["*.bed", "*.bed.gz"]
+    help: "For WES: target capture regions BED file. Enables Manta --exome mode. Leave blank for WGS."
+
+agent_requirements:
+  cpu_cores: 8
+  memory_gb: 32
+
+alternative_agent_requirements:
+  Default:
+    cpu_cores: 8
+    memory_gb: 32
+    description: "Typical WGS Manta run (32 GB memory)"
+  Large:
+    cpu_cores: 16
+    memory_gb: 64
+    description: "For high-coverage or large structural variant regions (64 GB memory)"
+
+steps:
+  # ---- Step 0: Prepare target BED for WES mode (bgzip+tabix not in manta container) ----
+  - name: prepare_target_bed
+    description: bgzip and index target BED for WES mode (skipped for WGS)
+    type: cmd
+    docker:
+      image: quay.io/biocontainers/mulled-v2-e5d375990341c5aef3c9aff74f96f66f65375ef6:2d15960ccea84e249a150b7f5d4db3a42fc2d6c3-0
+    args:
+      - |- # shell
+        set -euo pipefail
+
+        if [ -z "${target_bed:-}" ] || [ "$target_bed" = "" ] || [ ! -f "$target_bed" ]; then
+            echo "No target BED provided - WGS mode, skipping."
+            exit 0
+        fi
+
+        log_dir="${output_folder}/logs"
+        mkdir -p "$log_dir"
+        log="${log_dir}/${sample_name}.svs_bed_prep.log"
+        > "$log"
+
+        echo "WES mode: preparing target BED for Manta..."
+        workdir="/scratch/${sample_name}_bedprep_${RANDOM}"
+        mkdir -p "$workdir"
+        cd "$workdir"
+
+        if [[ "$target_bed" == *.gz ]]; then
+            gunzip -c "$target_bed" > ./target.bed
+        else
+            cp "$target_bed" ./target.bed
+        fi
+
+        bgzip -c ./target.bed > ./target.bed.gz
+        tabix -p bed ./target.bed.gz
+
+        cp ./target.bed.gz "${output_folder}/${sample_name}._tmp_target.bed.gz"
+        cp ./target.bed.gz.tbi "${output_folder}/${sample_name}._tmp_target.bed.gz.tbi"
+
+        cd /
+        rm -rf "$workdir"
+        echo "Target BED prepared: ${output_folder}/${sample_name}._tmp_target.bed.gz"
+
+  - name: manta_sv_calling
+    description: Run Manta germline SV calling and filter to PASS variants
+    type: cmd
+    docker:
+      image: quay.io/biocontainers/manta:1.6.0--h9ee0642_1
+    args:
+      - |- # shell
+        set -euo pipefail
+
+        STEP_START=$(date +%s)
+        log_dir="${output_folder}/logs"
+        mkdir -p "$log_dir"
+        log="${log_dir}/${sample_name}.svs_manta.log"
+        > "$log"
+
+        input_bam="${output_folder}/${sample_name}_dedup.bam"
+        if [ ! -f "$input_bam" ]; then
+            echo "ERROR: BAM not found: $input_bam"
+            exit 1
+        fi
+
+        echo "================================================"
+        echo "CALL SVs - Manta"
+        echo "================================================"
+        echo "Start:   $(date)"
+        echo "Sample:  $sample_name"
+        echo "Input:   $input_bam ($(du -sh "$input_bam" | cut -f1))"
+        echo "Output:  ${output_folder}/${sample_name}.svs.vcf.gz"
+        echo "CPUs:    $AGENT_CPU_CORES"
+        echo "Memory:  ${AGENT_MEMORY_GB}GB"
+        echo "Log:     $log"
+        echo "================================================"
+
+        workdir="/scratch/${sample_name}_manta_${RANDOM}"
+        mkdir -p "$workdir"
+        cd "$workdir"
+
+        echo "Copying inputs to scratch..."
+        cp "$input_bam" ./input.bam
+        cp "${input_bam}.bai" ./input.bam.bai
+        cp "$ref_fasta" ./ref.fasta
+        cp "${ref_fasta}.fai" ./ref.fasta.fai
+
+        # Build Manta config options (BED already bgzipped+indexed by prepare_target_bed step)
+        config_opts=""
+        if [ -f "${output_folder}/${sample_name}._tmp_target.bed.gz" ]; then
+            echo "WES mode: using prepared target BED"
+            cp "${output_folder}/${sample_name}._tmp_target.bed.gz" ./target.bed.gz
+            cp "${output_folder}/${sample_name}._tmp_target.bed.gz.tbi" ./target.bed.gz.tbi
+            config_opts="--exome --callRegions ./target.bed.gz"
+        fi
+
+        # ---- CONFIGURE MANTA ----
+        echo "Configuring Manta..."
+        configManta.py \
+            --bam ./input.bam \
+            --referenceFasta ./ref.fasta \
+            --runDir ./manta \
+            $config_opts >> "$log" 2>&1 \
+            || { echo "ERROR: Manta configuration failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+
+        # ---- RUN MANTA ----
+        echo "Running Manta workflow..."
+        python ./manta/runWorkflow.py \
+            -m local \
+            -j "$AGENT_CPU_CORES" >> "$log" 2>&1 \
+            || { echo "ERROR: Manta workflow failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+
+        echo "Manta complete."
+        ls -lh ./manta/results/variants/
+
+        # ---- SAVE RAW OUTPUT for filter step ----
+        # bgzip/tabix are not in the manta container; filtering is done in the next step
+        cp ./manta/results/variants/diploidSV.vcf.gz "${output_folder}/${sample_name}._tmp_svs_raw.vcf.gz"
+
+        cd /
+        rm -rf "$workdir"
+
+        STEP_END=$(date +%s)
+        elapsed=$(( STEP_END - STEP_START ))
+        echo "Manta complete in $(( elapsed / 60 ))m $(( elapsed % 60 ))s. Filtering in next step."
+
+  # ---- Step 2: Filter PASS variants (requires bgzip/tabix from htslib) ----
+  - name: filter_svs
+    description: Filter Manta output to PASS variants, bgzip and index
+    type: cmd
+    docker:
+      image: quay.io/biocontainers/mulled-v2-e5d375990341c5aef3c9aff74f96f66f65375ef6:2d15960ccea84e249a150b7f5d4db3a42fc2d6c3-0
+    args:
+      - |- # shell
+        set -euo pipefail
+
+        STEP_START=$(date +%s)
+        log_dir="${output_folder}/logs"
+        mkdir -p "$log_dir"
+        log="${log_dir}/${sample_name}.svs_filter.log"
+        > "$log"
+
+        raw_vcf="${output_folder}/${sample_name}._tmp_svs_raw.vcf.gz"
+        if [ ! -f "$raw_vcf" ]; then
+            echo "ERROR: Raw Manta VCF not found: $raw_vcf"
+            exit 1
+        fi
+
+        echo "================================================"
+        echo "CALL SVs - Step 2: Filter PASS Variants"
+        echo "================================================"
+        echo "Start:   $(date)"
+        echo "Sample:  $sample_name"
+        echo "Input:   $raw_vcf ($(du -sh "$raw_vcf" | cut -f1))"
+        echo "Output:  ${output_folder}/${sample_name}.svs.vcf.gz"
+        echo "Log:     $log"
+        echo "================================================"
+
+        workdir="/scratch/${sample_name}_svfilter_${RANDOM}"
+        mkdir -p "$workdir"
+        cd "$workdir"
+
+        cp "$raw_vcf" ./raw.vcf.gz
+
+        echo "Filtering to PASS variants..."
+        zcat ./raw.vcf.gz \
+            | awk 'substr($1,1,1)=="#" || $7=="." || $7=="PASS"' \
+            | bgzip -c > ./${sample_name}.svs.vcf.gz
+        tabix -p vcf ./${sample_name}.svs.vcf.gz
+
+        sv_count=$(zcat ./${sample_name}.svs.vcf.gz | grep -vc '^#' || true)
+        echo "PASS SVs: $sv_count"
+
+        cp ./${sample_name}.svs.vcf.gz "${output_folder}/${sample_name}.svs.vcf.gz"
+        cp ./${sample_name}.svs.vcf.gz.tbi "${output_folder}/${sample_name}.svs.vcf.gz.tbi"
+
+        # Clean up temp files
+        rm -f "${output_folder}/${sample_name}._tmp_svs_raw.vcf.gz"
+        rm -f "${output_folder}/${sample_name}._tmp_target.bed.gz" "${output_folder}/${sample_name}._tmp_target.bed.gz.tbi"
+
+        cd /
+        rm -rf "$workdir"
+
+        STEP_END=$(date +%s)
+        elapsed=$(( STEP_END - STEP_START ))
+
+        echo "================================================"
+        echo "CALL SVs COMPLETE"
+        echo "Step 2 complete in $(( elapsed / 60 ))m $(( elapsed % 60 ))s"
+        echo "Output: ${output_folder}/${sample_name}.svs.vcf.gz ($sv_count PASS variants)"
+        echo "================================================"
+
+  # ---- Step 3: Register output with VSPipeline (base agent - python3 always available) ----
+  - name: register_vspipeline
+    description: Register SV VCF with VSPipeline
+    type: cmd
+    args:
+      - |- # shell
+        set -euo pipefail
+
+        python3 "${TASK_DIR}/vspipeline-resources/vspipeline_utilities.py" update-vspipeline-json \
+            --input_dir "$output_folder" \
+            --sample "$sample_name" \
+            --file "${output_folder}/${sample_name}.svs.vcf.gz" \
+            --file_type bnd \
+            --task_name svs \
+            --scratch_dir "/scratch" || \
+            { echo "Warning: Failed to update vspipeline_inputs.json, continuing..."; }
+
+        echo "VSPipeline inputs registered for $sample_name (svs)"

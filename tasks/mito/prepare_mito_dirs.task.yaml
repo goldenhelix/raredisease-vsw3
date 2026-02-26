@@ -1,0 +1,321 @@
+name: Prepare MT Directories
+description: >
+  Standalone MT workflow entry point. Creates the output directory, extracts mitochondrial
+  FASTA from the genome reference, creates a shifted MT reference (GATK ShiftFasta strategy),
+  builds BWA-MEM2 indices, creates a PED file if not provided, and writes all shared
+  parameters to result.env for downstream stages.
+
+auto_generate_session_for_account: "{workspaceBot}"
+
+parameters:
+  - name: sample_name
+    label: Sample Name
+    type: string
+    help: "Unique identifier for this sample."
+
+  - name: case_id
+    label: Case ID
+    type: string
+    optional: true
+    help: "Family/case identifier. Defaults to sample_name."
+
+  - name: base_output_folder
+    label: Output Folder
+    type: directory
+    supports_location_mode: 'no_append'
+    persist_key: "mitovar.base_output_folder"
+
+  - name: genome_bam
+    label: Genome-Aligned BAM
+    type: file
+    supports_location_mode: 'read_only'
+    pattern_match: ["*.bam", "*.cram"]
+    help: "BAM aligned to the nuclear genome. MT reads will be extracted from this file."
+
+  - name: ref_fasta
+    label: Reference Genome (FASTA)
+    type: file
+    supports_location_mode: 'read_only'
+    pattern_match: ["*.fa", "*.fasta"]
+    persist_key: "mitovar.ref_fasta"
+    help: "Human reference genome FASTA (GRCh38 or GRCh37). Must have .fai index alongside."
+
+  - name: genome_build
+    label: Genome Build
+    type: enum
+    choices: ["GRCh38", "GRCh37"]
+    value: "GRCh38"
+
+  - name: mito_name
+    label: MT Contig Name
+    type: string
+    value: "chrM"
+    help: "'chrM' for GRCh38, 'MT' for GRCh37/Ensembl."
+
+  - name: sex
+    label: Sample Sex
+    type: enum
+    choices: ["unknown", "male", "female"]
+    value: "unknown"
+
+  - name: phenotype
+    label: Phenotype
+    type: enum
+    choices: ["affected", "unaffected"]
+    value: "affected"
+
+  - name: ped_file
+    label: Pedigree File (PED)
+    type: file
+    supports_location_mode: 'read_only'
+    optional: true
+    pattern_match: ["*.ped", "*.fam"]
+
+  - name: vep_cache
+    label: VEP Cache Directory
+    type: directory
+    supports_location_mode: 'read_only'
+    optional: true
+    persist_key: "mitovar.vep_cache"
+
+  - name: vep_cache_version
+    label: VEP Cache Version
+    type: string
+    value: "112"
+    optional: true
+    group: "Advanced Options"
+
+  - name: score_config_mt
+    label: Genmod Score Config (MT)
+    type: file
+    supports_location_mode: 'read_only'
+    optional: true
+    pattern_match: ["*.ini", "*.yaml", "*.yml"]
+    persist_key: "mitovar.score_config_mt"
+
+  - name: vcfanno_toml
+    label: vcfanno Config (TOML)
+    type: file
+    supports_location_mode: 'read_only'
+    optional: true
+    pattern_match: ["*.toml"]
+    persist_key: "mitovar.vcfanno_toml"
+
+  - name: vcfanno_resources
+    label: vcfanno Resources Directory
+    type: directory
+    supports_location_mode: 'read_only'
+    optional: true
+    persist_key: "mitovar.vcfanno_resources"
+
+agent_requirements:
+  cpu_cores: 4
+  memory_gb: 8
+
+alternative_agent_requirements:
+  Default:
+    cpu_cores: 4
+    memory_gb: 8
+    description: "Standard MT reference preparation"
+  Large:
+    cpu_cores: 8
+    memory_gb: 16
+    description: "If genome FASTA is very large or many indices need building"
+
+steps:
+  - name: setup_and_prepare_refs
+    description: Create output directory, extract MT FASTA, run ShiftFasta, write result.env
+    type: cmd
+    docker:
+      image: docker.io/broadinstitute/gatk:4.6.0.0
+    args:
+      - |- # shell
+        set -euo pipefail
+
+        STEP_START=$(date +%s)
+
+        # Resolve case_id
+        resolved_case_id="${case_id:-$sample_name}"
+        if [ -z "$resolved_case_id" ]; then
+            resolved_case_id="$sample_name"
+        fi
+
+        # ---- CREATE OUTPUT DIRECTORY ----
+        output_folder="${base_output_folder}/${sample_name}"
+        mkdir -p "$output_folder"
+
+        log_dir="${output_folder}/logs"
+        mkdir -p "$log_dir"
+        log="${log_dir}/${sample_name}.mito_setup.log"
+        > "$log"
+
+        echo "================================================"
+        echo "PREPARE MT DIRECTORIES - Step 1: Setup"
+        echo "================================================"
+        echo "Start:     $(date)"
+        echo "Sample:    $sample_name"
+        echo "MT contig: $mito_name"
+        echo "Reference: $ref_fasta"
+        echo "Output:    $output_folder"
+        echo "Log:       $log"
+        echo "================================================"
+
+        # ---- VALIDATE INPUTS ----
+        if [ ! -f "$genome_bam" ]; then
+            echo "ERROR: Genome BAM not found: $genome_bam"
+            exit 1
+        fi
+        if [ ! -f "$ref_fasta" ]; then
+            echo "ERROR: Reference FASTA not found: $ref_fasta"
+            exit 1
+        fi
+        if [ ! -f "${ref_fasta}.fai" ]; then
+            echo "ERROR: Reference FASTA index (.fai) not found: ${ref_fasta}.fai"
+            exit 1
+        fi
+
+        # ---- PREPARE MT REFERENCES ----
+        mt_refs_dir="${output_folder}/mt_refs"
+        mkdir -p "$mt_refs_dir"
+
+        echo "Extracting $mito_name from reference genome..."
+        samtools faidx "$ref_fasta" "$mito_name" > "${mt_refs_dir}/mt.fasta"
+        if [ ! -s "${mt_refs_dir}/mt.fasta" ]; then
+            echo "ERROR: Failed to extract $mito_name from $ref_fasta"
+            echo "Available contigs (first 30):"
+            cut -f1 "${ref_fasta}.fai" | head -30
+            exit 1
+        fi
+        samtools faidx "${mt_refs_dir}/mt.fasta"
+
+        echo "Creating MT sequence dictionary..."
+        gatk CreateSequenceDictionary \
+            -R "${mt_refs_dir}/mt.fasta" \
+            -O "${mt_refs_dir}/mt.dict" >> "$log" 2>&1 \
+            || { echo "ERROR: CreateSequenceDictionary failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+
+        echo "Running GATK ShiftFasta..."
+        gatk ShiftFasta \
+            -R "${mt_refs_dir}/mt.fasta" \
+            -O "${mt_refs_dir}/mt_shift.fasta" \
+            --shift-back-output "${mt_refs_dir}/mt_shift.chain" >> "$log" 2>&1 \
+            || { echo "ERROR: ShiftFasta failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+
+        if [ ! -f "${mt_refs_dir}/mt_shift.fasta.fai" ]; then
+            samtools faidx "${mt_refs_dir}/mt_shift.fasta"
+        fi
+        if [ ! -f "${mt_refs_dir}/mt_shift.dict" ]; then
+            gatk CreateSequenceDictionary \
+                -R "${mt_refs_dir}/mt_shift.fasta" \
+                -O "${mt_refs_dir}/mt_shift.dict" >> "$log" 2>&1
+        fi
+
+        echo "MT reference preparation complete."
+
+        # ---- CREATE PED FILE ----
+        case "$sex" in
+            male)    sex_ped=1 ;;
+            female)  sex_ped=2 ;;
+            *)       sex_ped=0 ;;
+        esac
+        case "$phenotype" in
+            affected)   pheno_ped=2 ;;
+            unaffected) pheno_ped=1 ;;
+            *)          pheno_ped=0 ;;
+        esac
+
+        ped_path=""
+        if [ -n "$ped_file" ] && [ "$ped_file" != "" ] && [ -f "$ped_file" ]; then
+            cp "$ped_file" "${output_folder}/${sample_name}.ped"
+            ped_path="${output_folder}/${sample_name}.ped"
+        else
+            printf "%s\t%s\t0\t0\t%s\t%s\n" \
+                "$resolved_case_id" "$sample_name" "$sex_ped" "$pheno_ped" \
+                > "${output_folder}/${sample_name}.ped"
+            ped_path="${output_folder}/${sample_name}.ped"
+        fi
+
+        # ---- WRITE result.env ----
+        output_folder_rel="${output_folder#$WORKSPACE_DIR/}"
+        ref_fasta_rel="${ref_fasta#$WORKSPACE_DIR/}"
+        genome_bam_rel="${genome_bam#$WORKSPACE_DIR/}"
+        ped_path_rel="${ped_path#$WORKSPACE_DIR/}"
+
+        echo "output_folder=${output_folder_rel}" > result.env
+        echo "sample_name=${sample_name}" >> result.env
+        echo "case_id=${resolved_case_id}" >> result.env
+        echo "ref_fasta=${ref_fasta_rel}" >> result.env
+        echo "genome_bam=${genome_bam_rel}" >> result.env
+        echo "genome_build=${genome_build}" >> result.env
+        echo "mito_name=${mito_name}" >> result.env
+        echo "ped_file=${ped_path_rel}" >> result.env
+
+        if [ -n "$vep_cache" ] && [ "$vep_cache" != "" ]; then
+            echo "vep_cache=${vep_cache#$WORKSPACE_DIR/}" >> result.env
+        fi
+        if [ -n "$vep_cache_version" ] && [ "$vep_cache_version" != "" ]; then
+            echo "vep_cache_version=${vep_cache_version}" >> result.env
+        fi
+        if [ -n "$score_config_mt" ] && [ "$score_config_mt" != "" ] && [ -f "$score_config_mt" ]; then
+            echo "score_config_mt=${score_config_mt#$WORKSPACE_DIR/}" >> result.env
+        fi
+        if [ -n "$vcfanno_toml" ] && [ "$vcfanno_toml" != "" ] && [ -f "$vcfanno_toml" ]; then
+            echo "vcfanno_toml=${vcfanno_toml#$WORKSPACE_DIR/}" >> result.env
+        fi
+        if [ -n "$vcfanno_resources" ] && [ "$vcfanno_resources" != "" ]; then
+            echo "vcfanno_resources=${vcfanno_resources#$WORKSPACE_DIR/}" >> result.env
+        fi
+
+        echo ""
+        echo "result.env:"
+        cat result.env
+
+        STEP_END=$(date +%s)
+        elapsed=$(( STEP_END - STEP_START ))
+        echo ""
+        echo "Step 1 complete in $(( elapsed / 60 ))m $(( elapsed % 60 ))s"
+
+  - name: build_bwamem2_mt_indices
+    description: Build BWA-MEM2 indices for standard and shifted MT FASTAs
+    type: cmd
+    docker:
+      image: quay.io/biocontainers/mulled-v2-e5d375990341c5aef3c9aff74f96f66f65375ef6:2d15960ccea84e249a150b7f5d4db3a42fc2d6c3-0
+    args:
+      - |- # shell
+        set -euo pipefail
+
+        STEP_START=$(date +%s)
+        output_folder="${base_output_folder}/${sample_name}"
+        log_dir="${output_folder}/logs"
+        mkdir -p "$log_dir"
+        log="${log_dir}/${sample_name}.mito_bwamem2_index.log"
+        > "$log"
+
+        mt_refs_dir="${output_folder}/mt_refs"
+
+        echo "================================================"
+        echo "PREPARE MT DIRECTORIES - Step 2: BWA-MEM2 Index"
+        echo "================================================"
+        echo "Start:   $(date)"
+        echo "Sample:  $sample_name"
+        echo "MT refs: $mt_refs_dir"
+        echo "Log:     $log"
+        echo "================================================"
+
+        echo "Building BWA-MEM2 index for standard MT..."
+        bwa-mem2 index "${mt_refs_dir}/mt.fasta" >> "$log" 2>&1 \
+            || { echo "ERROR: BWA-MEM2 index (standard MT) failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+
+        echo "Building BWA-MEM2 index for shifted MT..."
+        bwa-mem2 index "${mt_refs_dir}/mt_shift.fasta" >> "$log" 2>&1 \
+            || { echo "ERROR: BWA-MEM2 index (shifted MT) failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+
+        STEP_END=$(date +%s)
+        elapsed=$(( STEP_END - STEP_START ))
+
+        echo "================================================"
+        echo "PREPARE MT DIRECTORIES COMPLETE"
+        echo "Step 2 complete in $(( elapsed / 60 ))m $(( elapsed % 60 ))s"
+        echo "MT reference files:"
+        ls -lh "$mt_refs_dir"
+        echo "================================================"

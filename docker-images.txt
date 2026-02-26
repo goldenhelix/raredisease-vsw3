@@ -1,0 +1,25 @@
+# nf-core Rare Disease workflow - Docker image manifest
+# Pull all images: bash pull-images.sh
+# Or manually: grep -v '^[[:space:]]*#' docker-images.txt | grep -v '^[[:space:]]*$' | xargs -P 4 -I{} docker pull {}
+#
+# NOTE: All biocontainers images use quay.io (the authoritative Bioconda registry).
+#       docker.io/biocontainers/ is an incomplete mirror - do NOT use it.
+
+# Alignment
+registry.goldenhelix.com/public/sentieon:202503.01
+quay.io/biocontainers/mulled-v2-e5d375990341c5aef3c9aff74f96f66f65375ef6:2d15960ccea84e249a150b7f5d4db3a42fc2d6c3-0
+quay.io/biocontainers/picard:3.3.0--hdfd78af_0
+
+# Variant calling
+docker.io/google/deepvariant:1.8.0
+quay.io/biocontainers/glnexus:1.4.1--h40d77a6_0
+docker.io/broadinstitute/gatk:4.6.0.0
+quay.io/biocontainers/manta:1.6.0--h9ee0642_1
+quay.io/biocontainers/expansionhunter:5.0.0--hf366f20_0
+
+# QC
+quay.io/biocontainers/mosdepth:0.3.8--hd299d5a_0
+quay.io/biocontainers/qualimap:2.3--hdfd78af_0
+
+# Repeat expansion annotation (bundled within call_repeat_expansions task)
+quay.io/biocontainers/stranger:0.8.1--pyh5e36f6f_0

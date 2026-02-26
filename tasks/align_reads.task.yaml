@@ -1,0 +1,373 @@
+name: Align Reads
+description: >
+  Aligns paired-end FASTQ reads to the reference genome, then marks PCR duplicates
+  using Picard MarkDuplicates. Outputs a sorted, indexed, duplicate-marked BAM.
+  If a Sentieon license is available (GH_SERVER:8990), uses Sentieon BWA-MEM for
+  alignment; otherwise falls back to open-source BWA-MEM2.
+
+auto_generate_session_for_account: "{workspaceBot}"
+
+parameters:
+  - name: sample_name
+    label: Sample Name
+    type: string
+    help: "Sample identifier used as output file prefix and BAM read group name."
+
+  - name: output_folder
+    label: Output Folder
+    type: directory
+    supports_location_mode: 'no_append'
+    help: "Output directory for aligned BAM and metrics files."
+
+  - name: ref_fasta
+    label: Reference Genome
+    type: file
+    supports_location_mode: 'read_only'
+    optional: true
+    help: "Reference genome FASTA. If not provided, the workspace default reference is used."
+
+  - name: fastq_r1
+    label: FASTQ R1
+    type: file
+    supports_location_mode: 'read_only'
+    help: "Forward (R1) FASTQ file."
+
+  - name: fastq_r2
+    label: FASTQ R2
+    type: file
+    supports_location_mode: 'read_only'
+    optional: true
+    help: "Reverse (R2) FASTQ file. Leave blank for single-end data."
+
+  - name: bwamem2_index
+    label: BWA-MEM2 Index Directory
+    type: directory
+    supports_location_mode: 'read_only'
+    optional: true
+    help: "Pre-built BWA-MEM2 index directory. Used only when Sentieon is not available (~30 min to build for human genome)."
+    group: "Advanced Options"
+
+agent_requirements:
+  cpu_cores: 16
+  memory_gb: 64
+
+alternative_agent_requirements:
+  Small:
+    cpu_cores: 8
+    memory_gb: 32
+    description: "For targeted panels or single chromosomes (32 GB memory)"
+  Default:
+    cpu_cores: 16
+    memory_gb: 64
+    description: "For typical 30x WGS (64 GB memory)"
+  Large:
+    cpu_cores: 32
+    memory_gb: 128
+    description: "For high-coverage WGS >50x or pooled samples (128 GB memory)"
+
+steps:
+  # ---- Step 1a: Sentieon BWA-MEM Alignment (if license available) ----
+  - name: sentieon_bwa_align
+    description: Align reads with Sentieon BWA-MEM (runs only when Sentieon license is available)
+    type: cmd
+    docker:
+      image: registry.goldenhelix.com/public/sentieon:202503.01
+    args:
+      - |- # shell
+        set -euo pipefail
+
+        STEP_START=$(date +%s)
+        log_dir="${output_folder}/logs"
+        mkdir -p "$log_dir"
+
+        # Resolve reference: workspace default if not provided
+        if [ -z "${ref_fasta:-}" ]; then
+            ref_fasta="${WORKSPACE_DIR}/${RESOURCES_PATH}/${REFERENCE_PATH}"
+        fi
+
+        # Check Sentieon license availability via exit code (0 = success, non-zero = no license)
+        export SENTIEON_LICENSE="$GH_SERVER:8990"
+        if ! sentieon licclnt ping --server "$GH_SERVER:8990" 2>/dev/null; then
+            echo "No Sentieon license available at $GH_SERVER:8990 - skipping (BWA-MEM2 will run next)."
+            exit 0
+        fi
+
+        log="${log_dir}/${sample_name}.align_sentieon.log"
+        > "$log"
+
+        echo "================================================"
+        echo "ALIGN READS - Step 1a: Sentieon BWA-MEM"
+        echo "================================================"
+        echo "Start:   $(date)"
+        echo "Sample:  $sample_name"
+        echo "Ref:     $ref_fasta"
+        echo "R1:      $fastq_r1"
+        echo "R2:      ${fastq_r2:-<single-end>}"
+        echo "Output:  ${output_folder}/${sample_name}._tmp_aligned.bam"
+        echo "CPUs:    $AGENT_CPU_CORES"
+        echo "Memory:  ${AGENT_MEMORY_GB}GB"
+        echo "Log:     $log"
+        echo "================================================"
+
+        workdir="/scratch/${sample_name}_sentieon_align_${RANDOM}"
+        mkdir -p "$workdir"
+        cd "$workdir"
+
+        # Copy FASTA to scratch for sentieon util sort (needs local copy for BAM header).
+        # sentieon bwa mem uses the original path so it can find BWA index files in-place.
+        echo "Copying reference to scratch..."
+        cp "$ref_fasta" ./ref.fasta
+        cp "${ref_fasta}.fai" ./ref.fasta.fai
+
+        echo "Copying FASTQ files..."
+        cp "$fastq_r1" ./R1.fastq.gz
+
+        if [ -n "${fastq_r2:-}" ] && [ "$fastq_r2" != "" ] && [ -f "$fastq_r2" ]; then
+            cp "$fastq_r2" ./R2.fastq.gz
+            reads="./R1.fastq.gz ./R2.fastq.gz"
+            echo "Paired-end mode"
+        else
+            reads="./R1.fastq.gz"
+            echo "Single-end mode"
+        fi
+
+        rg="@RG\tID:${sample_name}\tSM:${sample_name}\tPL:ILLUMINA\tLB:${sample_name}\tPU:${sample_name}"
+
+        echo "Running Sentieon BWA-MEM..."
+        sentieon bwa mem \
+            -M \
+            -R "$rg" \
+            -t "$AGENT_CPU_CORES" \
+            -K 10000000 \
+            "$ref_fasta" \
+            $reads \
+            | sentieon util sort \
+                -r ./ref.fasta \
+                -o ./aligned_sorted.bam \
+                -t "$AGENT_CPU_CORES" \
+                --sam2bam -i - >> "$log" 2>&1 \
+            || { echo "ERROR: Sentieon alignment failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+
+        echo "Sentieon alignment complete. BAM size: $(du -sh ./aligned_sorted.bam | cut -f1)"
+
+        cp ./aligned_sorted.bam "${output_folder}/${sample_name}._tmp_aligned.bam"
+        # Flag file so BWA-MEM2 step knows to skip
+        touch "${output_folder}/${sample_name}._sentieon_done"
+
+        cd /
+        rm -rf "$workdir"
+
+        STEP_END=$(date +%s)
+        elapsed=$(( STEP_END - STEP_START ))
+        echo "Step 1a complete in $(( elapsed / 60 ))m $(( elapsed % 60 ))s (Sentieon BWA-MEM)."
+        echo "Output: ${output_folder}/${sample_name}._tmp_aligned.bam"
+
+  # ---- Step 1b: BWA-MEM2 Alignment (fallback when Sentieon is unavailable) ----
+  - name: bwamem2_align
+    description: Align reads with BWA-MEM2 (skipped if Sentieon already ran)
+    type: cmd
+    docker:
+      image: quay.io/biocontainers/mulled-v2-e5d375990341c5aef3c9aff74f96f66f65375ef6:2d15960ccea84e249a150b7f5d4db3a42fc2d6c3-0
+    args:
+      - |- # shell
+        set -euo pipefail
+
+        STEP_START=$(date +%s)
+        log_dir="${output_folder}/logs"
+        mkdir -p "$log_dir"
+
+        # Skip if Sentieon already aligned this sample
+        if [ -f "${output_folder}/${sample_name}._sentieon_done" ]; then
+            echo "Sentieon BWA-MEM alignment already completed - skipping BWA-MEM2."
+            rm -f "${output_folder}/${sample_name}._sentieon_done"
+            exit 0
+        fi
+
+        # Resolve reference: workspace default if not provided
+        if [ -z "${ref_fasta:-}" ]; then
+            ref_fasta="${WORKSPACE_DIR}/${RESOURCES_PATH}/${REFERENCE_PATH}"
+        fi
+
+        log="${log_dir}/${sample_name}.align_bwamem2.log"
+        > "$log"
+
+        echo "================================================"
+        echo "ALIGN READS - Step 1b: BWA-MEM2"
+        echo "================================================"
+        echo "Start:   $(date)"
+        echo "Sample:  $sample_name"
+        echo "Ref:     $ref_fasta"
+        echo "R1:      $fastq_r1"
+        echo "R2:      ${fastq_r2:-<single-end>}"
+        echo "Output:  ${output_folder}/${sample_name}._tmp_aligned.bam"
+        echo "CPUs:    $AGENT_CPU_CORES"
+        echo "Memory:  ${AGENT_MEMORY_GB}GB"
+        echo "Log:     $log"
+        echo "================================================"
+
+        workdir="/scratch/${sample_name}_align_${RANDOM}"
+        mkdir -p "$workdir"
+        cd "$workdir"
+
+        echo "Copying reference genome to scratch..."
+        cp "$ref_fasta" ./ref.fasta
+        cp "${ref_fasta}.fai" ./ref.fasta.fai
+
+        # ---- BWA-MEM2 INDEX ----
+        if [ -n "${bwamem2_index:-}" ] && [ "$bwamem2_index" != "" ] && [ -d "$bwamem2_index" ]; then
+            echo "Using pre-built BWA-MEM2 index from: $bwamem2_index"
+            cp "$bwamem2_index"/*.0123 ./ref.fasta.0123 2>/dev/null || true
+            cp "$bwamem2_index"/*.amb  ./ref.fasta.amb  2>/dev/null || true
+            cp "$bwamem2_index"/*.ann  ./ref.fasta.ann  2>/dev/null || true
+            cp "$bwamem2_index"/*.bwt.2bit.64 ./ref.fasta.bwt.2bit.64 2>/dev/null || true
+            cp "$bwamem2_index"/*.pac  ./ref.fasta.pac  2>/dev/null || true
+            if [ ! -f ./ref.fasta.0123 ]; then
+                echo "WARNING: Expected index file .0123 not found. Rebuilding..."
+                bwa-mem2 index ./ref.fasta >> "$log" 2>&1 \
+                    || { echo "ERROR: BWA-MEM2 index build failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+            fi
+        elif [ -f "${ref_fasta}.0123" ]; then
+            echo "Using BWA-MEM2 index alongside FASTA..."
+            cp "${ref_fasta}.0123" ./ref.fasta.0123
+            cp "${ref_fasta}.amb"  ./ref.fasta.amb
+            cp "${ref_fasta}.ann"  ./ref.fasta.ann
+            cp "${ref_fasta}.bwt.2bit.64" ./ref.fasta.bwt.2bit.64
+            cp "${ref_fasta}.pac"  ./ref.fasta.pac
+        else
+            echo "Building BWA-MEM2 index (this takes ~30 min for human genome)..."
+            bwa-mem2 index ./ref.fasta >> "$log" 2>&1 \
+                || { echo "ERROR: BWA-MEM2 index build failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+            echo "Index build complete."
+        fi
+
+        echo "Copying FASTQ files..."
+        cp "$fastq_r1" ./R1.fastq.gz
+
+        if [ -n "${fastq_r2:-}" ] && [ "$fastq_r2" != "" ] && [ -f "$fastq_r2" ]; then
+            cp "$fastq_r2" ./R2.fastq.gz
+            reads="./R1.fastq.gz ./R2.fastq.gz"
+            echo "Paired-end mode"
+        else
+            reads="./R1.fastq.gz"
+            echo "Single-end mode"
+        fi
+
+        echo "Aligning reads with BWA-MEM2..."
+        bwa-mem2 mem \
+            -t "$AGENT_CPU_CORES" \
+            -R "@RG\tID:${sample_name}\tSM:${sample_name}\tPL:ILLUMINA\tLB:${sample_name}\tPU:${sample_name}" \
+            ./ref.fasta \
+            $reads \
+            | samtools sort \
+                -@ "$AGENT_CPU_CORES" \
+                -m 2G \
+                -o ./aligned_sorted.bam \
+                - >> "$log" 2>&1 \
+            || { echo "ERROR: BWA-MEM2 alignment failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+
+        echo "Alignment complete. BAM size: $(du -sh ./aligned_sorted.bam | cut -f1)"
+
+        cp ./aligned_sorted.bam "${output_folder}/${sample_name}._tmp_aligned.bam"
+
+        cd /
+        rm -rf "$workdir"
+
+        STEP_END=$(date +%s)
+        elapsed=$(( STEP_END - STEP_START ))
+        echo "Step 1b complete in $(( elapsed / 60 ))m $(( elapsed % 60 ))s (BWA-MEM2)."
+        echo "Output: ${output_folder}/${sample_name}._tmp_aligned.bam"
+
+  # ---- Step 2: Picard MarkDuplicates ----
+  - name: mark_duplicates
+    description: Mark PCR duplicates with Picard MarkDuplicates
+    type: cmd
+    docker:
+      image: quay.io/biocontainers/picard:3.3.0--hdfd78af_0
+    args:
+      - |- # shell
+        set -euo pipefail
+
+        STEP_START=$(date +%s)
+        log_dir="${output_folder}/logs"
+        mkdir -p "$log_dir"
+        log="${log_dir}/${sample_name}.align_markdup.log"
+        > "$log"
+
+        tmp_bam="${output_folder}/${sample_name}._tmp_aligned.bam"
+        if [ ! -f "$tmp_bam" ]; then
+            echo "ERROR: Intermediate aligned BAM not found: $tmp_bam"
+            exit 1
+        fi
+
+        echo "================================================"
+        echo "ALIGN READS - Step 2: Mark Duplicates"
+        echo "================================================"
+        echo "Start:   $(date)"
+        echo "Sample:  $sample_name"
+        echo "Input:   $tmp_bam ($(du -sh "$tmp_bam" | cut -f1))"
+        echo "Output:  ${output_folder}/${sample_name}_dedup.bam"
+        echo "CPUs:    $AGENT_CPU_CORES"
+        echo "Memory:  ${AGENT_MEMORY_GB}GB"
+        echo "Log:     $log"
+        echo "================================================"
+
+        workdir="/scratch/${sample_name}_markdup_${RANDOM}"
+        mkdir -p "$workdir"
+        cd "$workdir"
+
+        echo "Copying intermediate BAM to scratch..."
+        cp "$tmp_bam" ./input.bam
+
+        # Compute Picard memory (leave 4 GB headroom)
+        picard_mem="$((AGENT_MEMORY_GB - 4))g"
+        echo "Picard memory: $picard_mem"
+
+        # ---- MARK DUPLICATES ----
+        echo "Running Picard MarkDuplicates..."
+        picard -Xmx"$picard_mem" MarkDuplicates \
+            --INPUT ./input.bam \
+            --OUTPUT ./markdup.bam \
+            --METRICS_FILE ./${sample_name}.markdup.metrics.txt \
+            --CREATE_INDEX true \
+            --TMP_DIR . \
+            --VALIDATION_STRINGENCY SILENT \
+            --OPTICAL_DUPLICATE_PIXEL_DISTANCE 2500 >> "$log" 2>&1 \
+            || { echo "ERROR: Picard MarkDuplicates failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+
+        # Picard CREATE_INDEX writes <basename>.bai (not .bam.bai)
+        echo "MarkDuplicates complete."
+
+        # ---- COPY FINAL OUTPUTS ----
+        echo "Copying outputs to output directory..."
+        cp ./markdup.bam "${output_folder}/${sample_name}_dedup.bam"
+        cp ./markdup.bai "${output_folder}/${sample_name}_dedup.bam.bai"
+        cp ./${sample_name}.markdup.metrics.txt "${output_folder}/${sample_name}.markdup.metrics.txt"
+
+        # ---- CLEAN UP INTERMEDIATE FILES ----
+        rm -f "${output_folder}/${sample_name}._tmp_aligned.bam"
+
+        # ---- CREATE SINGLETON PED FILE ----
+        # Used by genmod annotation downstream if no PED file is provided
+        ped_file="${output_folder}/${sample_name}.ped"
+        if [ ! -f "$ped_file" ]; then
+            printf "%s\t%s\t0\t0\t0\t2\n" "$sample_name" "$sample_name" > "$ped_file"
+            echo "Created singleton PED file: $ped_file"
+        fi
+
+        cd /
+        rm -rf "$workdir"
+
+        STEP_END=$(date +%s)
+        elapsed=$(( STEP_END - STEP_START ))
+
+        echo ""
+        echo "Output BAM: ${output_folder}/${sample_name}_dedup.bam ($(du -sh "${output_folder}/${sample_name}_dedup.bam" | cut -f1))"
+        echo ""
+        echo "Duplicate metrics:"
+        grep -A2 "ESTIMATED_LIBRARY_SIZE" "${output_folder}/${sample_name}.markdup.metrics.txt" | head -5
+
+        echo ""
+        echo "================================================"
+        echo "ALIGN READS COMPLETE"
+        echo "Step 2 complete in $(( elapsed / 60 ))m $(( elapsed % 60 ))s"
+        echo "================================================"

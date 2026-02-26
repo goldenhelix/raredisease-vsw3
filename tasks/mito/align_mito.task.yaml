@@ -1,0 +1,487 @@
+name: Extract and Align MT Reads
+description: >
+  Extracts mitochondrial reads from a genome-aligned BAM using GATK PrintReads,
+  converts to FASTQ via RevertSam + SamToFastq, then aligns to BOTH the standard MT
+  reference AND the shifted MT reference using BWA-MEM2. Each alignment is then processed
+  through GATK MergeBamAlignment, Picard AddOrReplaceReadGroups, and Picard MarkDuplicates.
+  Optionally subsamples to a target depth to prevent Mutect2 slowdowns from very high MT coverage.
+  Output: ${sample_name}.mt.bam in the output folder (the shifted BAM is an intermediate consumed by the MT calling step).
+
+auto_generate_session_for_account: "{workspaceBot}"
+
+parameters:
+  - name: sample_name
+    label: Sample Name
+    type: string
+
+  - name: output_folder
+    label: Output Folder
+    type: directory
+    supports_location_mode: 'no_append'
+
+  - name: mito_name
+    label: MT Contig Name
+    type: string
+    value: "chrM"
+
+  - name: genome_bam
+    label: Genome BAM
+    type: file
+    supports_location_mode: 'read_only'
+    pattern_match: ["*.bam", "*.cram"]
+    help: "Genome-aligned BAM from which MT reads will be extracted."
+
+  - name: mt_subsample_target_depth
+    label: MT Subsampling Target Depth
+    type: integer
+    value: "150"
+    optional: true
+    help: "Target read depth for MT subsampling (0 = disabled). Very high MT coverage (>500x) can slow GATK Mutect2."
+    group: "Advanced Options"
+
+agent_requirements:
+  cpu_cores: 8
+  memory_gb: 32
+
+alternative_agent_requirements:
+  Default:
+    cpu_cores: 8
+    memory_gb: 32
+    description: "Standard MT alignment (32 GB memory)"
+  Large:
+    cpu_cores: 16
+    memory_gb: 64
+    description: "For very high-coverage MT data (64 GB memory)"
+
+steps:
+  # ---- Step 1: Extract MT reads ----
+  - name: extract_mt_reads
+    description: Extract chrM reads with samtools, convert to FASTQ and unaligned BAM
+    type: cmd
+    docker:
+      image: docker.io/broadinstitute/gatk:4.6.0.0
+    args:
+      - |- # shell
+        set -euo pipefail
+
+        STEP_START=$(date +%s)
+        log_dir="${output_folder}/logs"
+        mkdir -p "$log_dir"
+        log="${log_dir}/${sample_name}.mito_extract.log"
+        > "$log"
+
+        mt_refs_dir="${output_folder}/mt_refs"
+        if [ ! -f "${mt_refs_dir}/mt.fasta" ]; then
+            echo "ERROR: MT reference not found: ${mt_refs_dir}/mt.fasta"
+            echo "Ensure Prepare MT References stage completed successfully."
+            exit 1
+        fi
+
+        if [ ! -f "$genome_bam" ]; then
+            echo "ERROR: Genome BAM not found: $genome_bam"
+            exit 1
+        fi
+
+        echo "================================================"
+        echo "ALIGN MT - Step 1: Extract MT Reads"
+        echo "================================================"
+        echo "Start:     $(date)"
+        echo "Sample:    $sample_name"
+        echo "MT contig: $mito_name"
+        echo "Input BAM: $genome_bam ($(du -sh "$genome_bam" | cut -f1))"
+        echo "Output:    ${output_folder}/${sample_name}._mt_tmp_R1.fastq.gz"
+        echo "Log:       $log"
+        echo "================================================"
+
+        # Check for BAI index
+        if [ ! -f "${genome_bam}.bai" ] && [ ! -f "${genome_bam%.*}.bai" ]; then
+            echo "WARNING: BAM index not found alongside $genome_bam - building index..."
+            samtools index "$genome_bam"
+        fi
+
+        workdir="/scratch/${sample_name}_mito_extract_${RANDOM}"
+        mkdir -p "$workdir"
+        cd "$workdir"
+
+        echo "Copying genome BAM to scratch..."
+        cp "$genome_bam" ./genome.bam
+        if [ -f "${genome_bam}.bai" ]; then
+            cp "${genome_bam}.bai" ./genome.bam.bai
+        else
+            cp "${genome_bam%.*}.bai" ./genome.bam.bai 2>/dev/null || samtools index ./genome.bam
+        fi
+
+        # Extract MT reads using samtools (faster than GATK for this)
+        echo "Extracting $mito_name reads with samtools..."
+        samtools view -b -o ./mt_mapped.bam ./genome.bam "$mito_name"
+        samtools view -b -f 8 -F 4 -o ./mt_unmapped_mate.bam ./genome.bam "$mito_name" 2>/dev/null || true
+        samtools merge -f ./mt_all.bam ./mt_mapped.bam ./mt_unmapped_mate.bam 2>/dev/null || cp ./mt_mapped.bam ./mt_all.bam
+
+        echo "MT reads extracted: $(samtools view -c ./mt_all.bam) reads"
+
+        # Sort by queryname for SamToFastq
+        echo "Sorting by queryname..."
+        samtools sort -n -@ "$AGENT_CPU_CORES" -o ./mt_queryname.bam ./mt_all.bam
+
+        # Convert to FASTQ using samtools
+        echo "Converting to paired FASTQ..."
+        samtools fastq \
+            -@ "$AGENT_CPU_CORES" \
+            -1 ./mt_R1.fastq.gz \
+            -2 ./mt_R2.fastq.gz \
+            -0 /dev/null \
+            -s /dev/null \
+            -n \
+            ./mt_queryname.bam
+
+        echo "FASTQ files created:"
+        echo "  R1: $(zcat ./mt_R1.fastq.gz | wc -l | awk '{print $1/4}') reads"
+        echo "  R2: $(zcat ./mt_R2.fastq.gz | wc -l | awk '{print $1/4}') reads"
+
+        # Save the unaligned BAM (needed for MergeBamAlignment)
+        echo "Creating unaligned (reverted) BAM..."
+        samtools view -b -u ./mt_queryname.bam | \
+            gatk RevertSam \
+                -I /dev/stdin \
+                -O ./mt_unaligned.bam \
+                --VALIDATION_STRINGENCY SILENT \
+                --ATTRIBUTE_TO_CLEAR FT \
+                --ATTRIBUTE_TO_CLEAR CO \
+                --SORT_ORDER coordinate \
+                --RESTORE_ORIGINAL_QUALITIES false 2>> "$log" || true
+
+        # If RevertSam failed, create uBAM directly from sorted queryname BAM
+        if [ ! -s ./mt_unaligned.bam ]; then
+            echo "RevertSam fallback: creating uBAM from FASTQ..."
+            gatk FastqToSam \
+                -F1 ./mt_R1.fastq.gz \
+                -F2 ./mt_R2.fastq.gz \
+                -O ./mt_unaligned.bam \
+                -SM "${sample_name}" \
+                -LB "${sample_name}" \
+                -PL ILLUMINA >> "$log" 2>&1 \
+                || { echo "ERROR: FastqToSam failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+        fi
+
+        # Copy FASTQs and uBAM to output folder for next step
+        cp ./mt_R1.fastq.gz "${output_folder}/${sample_name}._mt_tmp_R1.fastq.gz"
+        cp ./mt_R2.fastq.gz "${output_folder}/${sample_name}._mt_tmp_R2.fastq.gz"
+        cp ./mt_unaligned.bam "${output_folder}/${sample_name}._mt_tmp_unaligned.bam"
+
+        cd /
+        rm -rf "$workdir"
+
+        STEP_END=$(date +%s)
+        elapsed=$(( STEP_END - STEP_START ))
+        echo "Step 1 complete in $(( elapsed / 60 ))m $(( elapsed % 60 ))s (MT read extraction)."
+
+  # ---- Step 2: Align to MT and shifted MT ----
+  - name: align_mt
+    description: BWA-MEM2 alignment to standard and shifted MT references
+    type: cmd
+    docker:
+      image: quay.io/biocontainers/mulled-v2-e5d375990341c5aef3c9aff74f96f66f65375ef6:2d15960ccea84e249a150b7f5d4db3a42fc2d6c3-0
+    args:
+      - |- # shell
+        set -euo pipefail
+
+        STEP_START=$(date +%s)
+        log_dir="${output_folder}/logs"
+        mkdir -p "$log_dir"
+        log="${log_dir}/${sample_name}.mito_align.log"
+        > "$log"
+
+        mt_refs_dir="${output_folder}/mt_refs"
+        r1="${output_folder}/${sample_name}._mt_tmp_R1.fastq.gz"
+        r2="${output_folder}/${sample_name}._mt_tmp_R2.fastq.gz"
+
+        if [ ! -f "$r1" ] || [ ! -f "$r2" ]; then
+            echo "ERROR: MT FASTQ files not found from extraction step."
+            exit 1
+        fi
+
+        echo "================================================"
+        echo "ALIGN MT - Step 2: BWA-MEM2 Alignment"
+        echo "================================================"
+        echo "Start:   $(date)"
+        echo "Sample:  $sample_name"
+        echo "R1:      $r1 ($(du -sh "$r1" | cut -f1))"
+        echo "Output:  ${output_folder}/${sample_name}._mt_tmp_aligned.bam"
+        echo "CPUs:    $AGENT_CPU_CORES"
+        echo "Log:     $log"
+        echo "================================================"
+
+        workdir="/scratch/${sample_name}_mito_align_${RANDOM}"
+        mkdir -p "$workdir"
+        cd "$workdir"
+
+        cp "$r1" ./R1.fastq.gz
+        cp "$r2" ./R2.fastq.gz
+
+        # ---- Align to standard MT ----
+        echo "Aligning to standard MT reference..."
+        cp "${mt_refs_dir}/mt.fasta" ./mt.fasta
+        cp "${mt_refs_dir}/mt.fasta.fai" ./mt.fasta.fai
+        cp "${mt_refs_dir}/mt.fasta.0123" ./mt.fasta.0123
+        cp "${mt_refs_dir}/mt.fasta.amb"  ./mt.fasta.amb
+        cp "${mt_refs_dir}/mt.fasta.ann"  ./mt.fasta.ann
+        cp "${mt_refs_dir}/mt.fasta.bwt.2bit.64" ./mt.fasta.bwt.2bit.64
+        cp "${mt_refs_dir}/mt.fasta.pac"  ./mt.fasta.pac
+
+        bwa-mem2 mem \
+            -t "$AGENT_CPU_CORES" \
+            -R "@RG\tID:${sample_name}\tSM:${sample_name}\tPL:ILLUMINA\tLB:${sample_name}" \
+            ./mt.fasta \
+            ./R1.fastq.gz ./R2.fastq.gz \
+            2>> "$log" \
+            | samtools sort -@ "$AGENT_CPU_CORES" -o ./mt_aligned.bam - \
+            || { echo "ERROR: BWA-MEM2 MT alignment failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+
+        echo "Standard MT alignment: $(samtools view -c ./mt_aligned.bam) reads aligned"
+
+        # ---- Align to shifted MT ----
+        echo "Aligning to shifted MT reference..."
+        cp "${mt_refs_dir}/mt_shift.fasta" ./mt_shift.fasta
+        cp "${mt_refs_dir}/mt_shift.fasta.fai" ./mt_shift.fasta.fai
+        cp "${mt_refs_dir}/mt_shift.fasta.0123" ./mt_shift.fasta.0123
+        cp "${mt_refs_dir}/mt_shift.fasta.amb"  ./mt_shift.fasta.amb
+        cp "${mt_refs_dir}/mt_shift.fasta.ann"  ./mt_shift.fasta.ann
+        cp "${mt_refs_dir}/mt_shift.fasta.bwt.2bit.64" ./mt_shift.fasta.bwt.2bit.64
+        cp "${mt_refs_dir}/mt_shift.fasta.pac"  ./mt_shift.fasta.pac
+
+        bwa-mem2 mem \
+            -t "$AGENT_CPU_CORES" \
+            -R "@RG\tID:${sample_name}\tSM:${sample_name}\tPL:ILLUMINA\tLB:${sample_name}" \
+            ./mt_shift.fasta \
+            ./R1.fastq.gz ./R2.fastq.gz \
+            2>> "$log" \
+            | samtools sort -@ "$AGENT_CPU_CORES" -o ./mt_shift_aligned.bam - \
+            || { echo "ERROR: BWA-MEM2 shifted MT alignment failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+
+        echo "Shifted MT alignment: $(samtools view -c ./mt_shift_aligned.bam) reads aligned"
+
+        # Save aligned BAMs to output folder for next step
+        cp ./mt_aligned.bam "${output_folder}/${sample_name}._mt_tmp_aligned.bam"
+        cp ./mt_shift_aligned.bam "${output_folder}/${sample_name}._mt_tmp_shift_aligned.bam"
+
+        cd /
+        rm -rf "$workdir"
+
+        STEP_END=$(date +%s)
+        elapsed=$(( STEP_END - STEP_START ))
+        echo "Step 2 complete in $(( elapsed / 60 ))m $(( elapsed % 60 ))s (MT alignment)."
+
+  # ---- Step 3: MergeBamAlignment + MarkDuplicates ----
+  - name: merge_and_markdup
+    description: Merge aligned BAMs, add read groups, mark duplicates, and optionally subsample
+    type: cmd
+    docker:
+      image: docker.io/broadinstitute/gatk:4.6.0.0
+    args:
+      - |- # shell
+        set -euo pipefail
+
+        STEP_START=$(date +%s)
+        log_dir="${output_folder}/logs"
+        mkdir -p "$log_dir"
+        log="${log_dir}/${sample_name}.mito_markdup.log"
+        > "$log"
+
+        mt_refs_dir="${output_folder}/mt_refs"
+        ubam="${output_folder}/${sample_name}._mt_tmp_unaligned.bam"
+        aligned="${output_folder}/${sample_name}._mt_tmp_aligned.bam"
+        shift_aligned="${output_folder}/${sample_name}._mt_tmp_shift_aligned.bam"
+
+        for f in "$ubam" "$aligned" "$shift_aligned"; do
+            if [ ! -f "$f" ]; then
+                echo "ERROR: Required intermediate file not found: $f"
+                exit 1
+            fi
+        done
+
+        echo "================================================"
+        echo "ALIGN MT - Step 3: Merge, MarkDup, Subsample"
+        echo "================================================"
+        echo "Start:   $(date)"
+        echo "Sample:  $sample_name"
+        echo "Output:  ${output_folder}/${sample_name}.mt.bam"
+        echo "CPUs:    $AGENT_CPU_CORES"
+        echo "Memory:  ${AGENT_MEMORY_GB}GB"
+        echo "Log:     $log"
+        echo "================================================"
+
+        workdir="/scratch/${sample_name}_mito_merge_${RANDOM}"
+        mkdir -p "$workdir"
+        cd "$workdir"
+
+        cp "$ubam" ./mt_unaligned.bam
+        cp "$aligned" ./mt_aligned.bam
+        cp "$shift_aligned" ./mt_shift_aligned.bam
+        cp "${mt_refs_dir}/mt.fasta" ./mt.fasta
+        cp "${mt_refs_dir}/mt.fasta.fai" ./mt.fasta.fai
+        cp "${mt_refs_dir}/mt.dict" ./mt.dict
+        cp "${mt_refs_dir}/mt_shift.fasta" ./mt_shift.fasta
+        cp "${mt_refs_dir}/mt_shift.fasta.fai" ./mt_shift.fasta.fai
+        cp "${mt_refs_dir}/mt_shift.dict" ./mt_shift.dict
+
+        picard_mem="$((AGENT_MEMORY_GB - 4))g"
+        echo "Picard memory: $picard_mem"
+
+        # ---- Process standard MT ----
+        echo "Processing standard MT alignment (MergeBamAlignment)..."
+
+        gatk MergeBamAlignment \
+            -UNMAPPED_BAM ./mt_unaligned.bam \
+            -ALIGNED_BAM ./mt_aligned.bam \
+            -O ./mt_merged.bam \
+            -R ./mt.fasta \
+            --SORT_ORDER coordinate \
+            --CREATE_INDEX true \
+            --CLIP_ADAPTERS false \
+            --MAX_INSERTIONS_OR_DELETIONS -1 \
+            --PRIMARY_ALIGNMENT_STRATEGY MostDistant \
+            --ATTRIBUTES_TO_RETAIN XS \
+            --VALIDATION_STRINGENCY SILENT \
+            --TMP_DIR . >> "$log" 2>&1 || {
+                echo "MergeBamAlignment failed - using aligned BAM directly"
+                cp ./mt_aligned.bam ./mt_merged.bam
+                samtools index ./mt_merged.bam
+            }
+
+        # Ensure all reads have consistent read groups (MergeBamAlignment can strip RG tags
+        # when the aligned and unaligned BAMs have different RG IDs)
+        echo "Setting read groups (standard MT)..."
+        gatk AddOrReplaceReadGroups \
+            -I ./mt_merged.bam \
+            -O ./mt_merged_rg.bam \
+            --RGID "${sample_name}" \
+            --RGLB "${sample_name}" \
+            --RGPL ILLUMINA \
+            --RGPU "${sample_name}" \
+            --RGSM "${sample_name}" \
+            --SORT_ORDER coordinate \
+            --VALIDATION_STRINGENCY SILENT \
+            --TMP_DIR . >> "$log" 2>&1 \
+            || { echo "ERROR: AddOrReplaceReadGroups (standard MT) failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+        mv ./mt_merged_rg.bam ./mt_merged.bam
+        samtools index ./mt_merged.bam
+
+        echo "Running MarkDuplicates (standard MT)..."
+        gatk MarkDuplicates \
+            -I ./mt_merged.bam \
+            -O ./mt_markdup.bam \
+            -M ./mt_markdup.metrics.txt \
+            --TMP_DIR . \
+            --VALIDATION_STRINGENCY SILENT >> "$log" 2>&1 \
+            || { echo "ERROR: MarkDuplicates (MT) failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+
+        samtools sort -@ "$AGENT_CPU_CORES" -o ./mt_sorted.bam ./mt_markdup.bam
+        samtools index ./mt_sorted.bam
+
+        # ---- Process shifted MT ----
+        echo "Processing shifted MT alignment (MergeBamAlignment)..."
+
+        gatk MergeBamAlignment \
+            -UNMAPPED_BAM ./mt_unaligned.bam \
+            -ALIGNED_BAM ./mt_shift_aligned.bam \
+            -O ./mt_shift_merged.bam \
+            -R ./mt_shift.fasta \
+            --SORT_ORDER coordinate \
+            --CREATE_INDEX true \
+            --CLIP_ADAPTERS false \
+            --MAX_INSERTIONS_OR_DELETIONS -1 \
+            --PRIMARY_ALIGNMENT_STRATEGY MostDistant \
+            --ATTRIBUTES_TO_RETAIN XS \
+            --VALIDATION_STRINGENCY SILENT \
+            --TMP_DIR . >> "$log" 2>&1 || {
+                echo "MergeBamAlignment (shift) failed - using aligned BAM directly"
+                cp ./mt_shift_aligned.bam ./mt_shift_merged.bam
+                samtools index ./mt_shift_merged.bam
+            }
+
+        # Ensure all reads have consistent read groups
+        echo "Setting read groups (shifted MT)..."
+        gatk AddOrReplaceReadGroups \
+            -I ./mt_shift_merged.bam \
+            -O ./mt_shift_merged_rg.bam \
+            --RGID "${sample_name}" \
+            --RGLB "${sample_name}" \
+            --RGPL ILLUMINA \
+            --RGPU "${sample_name}" \
+            --RGSM "${sample_name}" \
+            --SORT_ORDER coordinate \
+            --VALIDATION_STRINGENCY SILENT \
+            --TMP_DIR . >> "$log" 2>&1 \
+            || { echo "ERROR: AddOrReplaceReadGroups (shifted MT) failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+        mv ./mt_shift_merged_rg.bam ./mt_shift_merged.bam
+        samtools index ./mt_shift_merged.bam
+
+        echo "Running MarkDuplicates (shifted MT)..."
+        gatk MarkDuplicates \
+            -I ./mt_shift_merged.bam \
+            -O ./mt_shift_markdup.bam \
+            -M ./mt_shift_markdup.metrics.txt \
+            --TMP_DIR . \
+            --VALIDATION_STRINGENCY SILENT >> "$log" 2>&1 \
+            || { echo "ERROR: MarkDuplicates (shifted MT) failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+
+        samtools sort -@ "$AGENT_CPU_CORES" -o ./mt_shift_sorted.bam ./mt_shift_markdup.bam
+        samtools index ./mt_shift_sorted.bam
+
+        # ---- Optional MT subsampling ----
+        target_depth="${mt_subsample_target_depth:-150}"
+        if [ "$target_depth" != "0" ] && [ -n "$target_depth" ]; then
+            echo "Checking MT coverage for subsampling (target: ${target_depth}x)..."
+
+            # Calculate mean depth using samtools
+            mean_depth=$(samtools depth -a ./mt_sorted.bam 2>/dev/null | awk '{sum+=$3; n++} END {if(n>0) print int(sum/n); else print 0}')
+            echo "Mean MT depth: ${mean_depth}x"
+
+            if [ "$mean_depth" -gt "$target_depth" ] 2>/dev/null; then
+                subsample_frac=$(awk -v td="$target_depth" -v md="$mean_depth" 'BEGIN{printf "%.6f", td/md}')
+                echo "Subsampling to fraction: $subsample_frac (from ${mean_depth}x to ~${target_depth}x)"
+                samtools view -b -s "42${subsample_frac}" ./mt_sorted.bam > ./mt_subsampled.bam
+                samtools index ./mt_subsampled.bam
+                mv ./mt_subsampled.bam ./mt_sorted.bam
+                mv ./mt_subsampled.bam.bai ./mt_sorted.bam.bai
+
+                # Subsample shifted too
+                samtools view -b -s "42${subsample_frac}" ./mt_shift_sorted.bam > ./mt_shift_subsampled.bam
+                samtools index ./mt_shift_subsampled.bam
+                mv ./mt_shift_subsampled.bam ./mt_shift_sorted.bam
+                mv ./mt_shift_subsampled.bam.bai ./mt_shift_sorted.bam.bai
+
+                echo "Subsampling complete."
+            else
+                echo "Mean depth (${mean_depth}x) <= target (${target_depth}x), skipping subsampling."
+            fi
+        else
+            echo "MT subsampling disabled (target_depth=0)."
+        fi
+
+        # ---- COPY FINAL OUTPUTS ----
+        echo "Copying final MT BAMs to output folder..."
+        cp ./mt_sorted.bam "${output_folder}/${sample_name}.mt.bam"
+        cp ./mt_sorted.bam.bai "${output_folder}/${sample_name}.mt.bam.bai"
+        cp ./mt_shift_sorted.bam "${output_folder}/${sample_name}.mt_shift.bam"
+        cp ./mt_shift_sorted.bam.bai "${output_folder}/${sample_name}.mt_shift.bam.bai"
+        cp ./mt_markdup.metrics.txt "${output_folder}/${sample_name}.mt.markdup.metrics.txt"
+
+        # ---- CLEAN UP INTERMEDIATES ----
+        rm -f "${output_folder}/${sample_name}._mt_tmp_R1.fastq.gz"
+        rm -f "${output_folder}/${sample_name}._mt_tmp_R2.fastq.gz"
+        rm -f "${output_folder}/${sample_name}._mt_tmp_unaligned.bam"
+        rm -f "${output_folder}/${sample_name}._mt_tmp_aligned.bam"
+        rm -f "${output_folder}/${sample_name}._mt_tmp_shift_aligned.bam"
+
+        cd /
+        rm -rf "$workdir"
+
+        STEP_END=$(date +%s)
+        elapsed=$(( STEP_END - STEP_START ))
+
+        echo "================================================"
+        echo "MT BAM size: $(du -sh "${output_folder}/${sample_name}.mt.bam" | cut -f1)"
+        echo "ALIGN MT READS COMPLETE"
+        echo "Step 3 complete in $(( elapsed / 60 ))m $(( elapsed % 60 ))s"
+        echo "================================================"

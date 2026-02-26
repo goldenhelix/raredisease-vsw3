@@ -1,0 +1,172 @@
+name: Prepare MT References
+description: >
+  Extracts the mitochondrial FASTA from the genome reference, creates a shifted MT
+  reference using GATK ShiftFasta (shifts the sequence ~8 kb to avoid D-loop artifacts),
+  and builds BWA-MEM2 indices for both standard and shifted MT FASTAs. Outputs are saved
+  to ${output_folder}/mt_refs/ for use by downstream MT alignment and variant calling tasks.
+
+auto_generate_session_for_account: "{workspaceBot}"
+
+parameters:
+  - name: output_folder
+    label: Output Folder
+    type: directory
+    supports_location_mode: 'no_append'
+
+  - name: ref_fasta
+    label: Reference Genome
+    type: file
+    supports_location_mode: 'read_only'
+    help: "Genome FASTA from which the MT contig will be extracted."
+
+  - name: mito_name
+    label: MT Contig Name
+    type: string
+    value: "chrM"
+    help: "Name of the MT contig in the reference (e.g., 'chrM' or 'MT')."
+
+agent_requirements:
+  cpu_cores: 4
+  memory_gb: 8
+
+steps:
+  - name: prepare_mt_refs
+    description: Extract MT FASTA, run GATK ShiftFasta, and build BWA-MEM2 indices
+    type: cmd
+    docker:
+      image: docker.io/broadinstitute/gatk:4.6.0.0
+    args:
+      - |- # shell
+        set -euo pipefail
+
+        STEP_START=$(date +%s)
+        log_dir="${output_folder}/logs"
+        mkdir -p "$log_dir"
+        log="${log_dir}/mt_refs.gatk.log"
+        > "$log"
+
+        echo "================================================"
+        echo "PREPARE MT REFERENCES - Step 1: GATK ShiftFasta"
+        echo "================================================"
+        echo "Start:     $(date)"
+        echo "Reference: $ref_fasta"
+        echo "MT contig: $mito_name"
+        echo "Output:    ${output_folder}/mt_refs/"
+        echo "Log:       $log"
+        echo "================================================"
+
+        # NOTE: broadinstitute/gatk includes gatk4, samtools, and picard
+        # bwa-mem2 is NOT in this container - indices are built in the next step
+
+        mt_refs_dir="${output_folder}/mt_refs"
+        mkdir -p "$mt_refs_dir"
+
+        # Clean up any partial outputs from previous failed runs
+        rm -f "${mt_refs_dir}/mt.fasta" "${mt_refs_dir}/mt.fasta.fai" "${mt_refs_dir}/mt.dict"
+        rm -f "${mt_refs_dir}/mt_shift.fasta" "${mt_refs_dir}/mt_shift.fasta.fai" "${mt_refs_dir}/mt_shift.dict" "${mt_refs_dir}/mt_shift.chain"
+
+        # ---- EXTRACT MT FASTA ----
+        echo "Extracting $mito_name from reference genome..."
+        samtools faidx "$ref_fasta" "$mito_name" > "${mt_refs_dir}/mt.fasta"
+
+        if [ ! -s "${mt_refs_dir}/mt.fasta" ]; then
+            echo "ERROR: Failed to extract $mito_name from $ref_fasta"
+            echo "Available contigs (first 30):"
+            cut -f1 "${ref_fasta}.fai" | head -30 || true
+            exit 1
+        fi
+
+        MT_SIZE=$(wc -c < "${mt_refs_dir}/mt.fasta")
+        echo "MT FASTA size: $MT_SIZE bytes"
+        samtools faidx "${mt_refs_dir}/mt.fasta"
+
+        # Create sequence dictionary
+        echo "Creating MT sequence dictionary..."
+        gatk CreateSequenceDictionary \
+            -R "${mt_refs_dir}/mt.fasta" \
+            -O "${mt_refs_dir}/mt.dict" >> "$log" 2>&1 \
+            || { echo "ERROR: CreateSequenceDictionary failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+
+        # ---- GATK ShiftFasta ----
+        echo "Running GATK ShiftFasta to create shifted MT reference..."
+        gatk ShiftFasta \
+            -R "${mt_refs_dir}/mt.fasta" \
+            -O "${mt_refs_dir}/mt_shift.fasta" \
+            --shift-back-output "${mt_refs_dir}/mt_shift.chain" >> "$log" 2>&1 \
+            || { echo "ERROR: ShiftFasta failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+
+        # ShiftFasta auto-creates .fai and .dict for the output FASTA
+        # If not auto-created, create them
+        if [ ! -f "${mt_refs_dir}/mt_shift.fasta.fai" ]; then
+            samtools faidx "${mt_refs_dir}/mt_shift.fasta"
+        fi
+        if [ ! -f "${mt_refs_dir}/mt_shift.dict" ]; then
+            gatk CreateSequenceDictionary \
+                -R "${mt_refs_dir}/mt_shift.fasta" \
+                -O "${mt_refs_dir}/mt_shift.dict" >> "$log" 2>&1
+        fi
+
+        echo "Shifted MT FASTA created."
+        echo "Contents of mt_refs/:"
+        ls -lh "$mt_refs_dir"
+
+        STEP_END=$(date +%s)
+        elapsed=$(( STEP_END - STEP_START ))
+        echo "Step 1 complete in $(( elapsed / 60 ))m $(( elapsed % 60 ))s (GATK ShiftFasta)."
+
+  - name: build_bwamem2_indices
+    description: Build BWA-MEM2 indices for standard and shifted MT FASTAs
+    type: cmd
+    docker:
+      image: quay.io/biocontainers/mulled-v2-e5d375990341c5aef3c9aff74f96f66f65375ef6:2d15960ccea84e249a150b7f5d4db3a42fc2d6c3-0
+    args:
+      - |- # shell
+        set -euo pipefail
+
+        STEP_START=$(date +%s)
+        log_dir="${output_folder}/logs"
+        mkdir -p "$log_dir"
+        log="${log_dir}/mt_refs.bwamem2_index.log"
+        > "$log"
+
+        mt_refs_dir="${output_folder}/mt_refs"
+
+        echo "================================================"
+        echo "PREPARE MT REFERENCES - Step 2: BWA-MEM2 Index"
+        echo "================================================"
+        echo "Start:   $(date)"
+        echo "MT refs: $mt_refs_dir"
+        echo "Log:     $log"
+        echo "================================================"
+
+        if [ ! -f "${mt_refs_dir}/mt.fasta" ]; then
+            echo "ERROR: MT FASTA not found: ${mt_refs_dir}/mt.fasta"
+            exit 1
+        fi
+        if [ ! -f "${mt_refs_dir}/mt_shift.fasta" ]; then
+            echo "ERROR: Shifted MT FASTA not found: ${mt_refs_dir}/mt_shift.fasta"
+            exit 1
+        fi
+
+        # ---- Build index for standard MT ----
+        echo "Building BWA-MEM2 index for standard MT..."
+        bwa-mem2 index "${mt_refs_dir}/mt.fasta" >> "$log" 2>&1 \
+            || { echo "ERROR: BWA-MEM2 index (standard MT) failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+
+        # ---- Build index for shifted MT ----
+        echo "Building BWA-MEM2 index for shifted MT..."
+        bwa-mem2 index "${mt_refs_dir}/mt_shift.fasta" >> "$log" 2>&1 \
+            || { echo "ERROR: BWA-MEM2 index (shifted MT) failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+
+        echo "Index files created:"
+        ls -lh ${mt_refs_dir}/*.0123 ${mt_refs_dir}/*.bwt.2bit.64 2>/dev/null || true
+
+        STEP_END=$(date +%s)
+        elapsed=$(( STEP_END - STEP_START ))
+
+        echo "================================================"
+        echo "PREPARE MT REFERENCES COMPLETE"
+        echo "Step 2 complete in $(( elapsed / 60 ))m $(( elapsed % 60 ))s"
+        echo "Files in ${output_folder}/mt_refs/:"
+        ls -lh "$mt_refs_dir"
+        echo "================================================"

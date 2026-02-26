@@ -1,0 +1,160 @@
+name: Mitochondrial Variation Analysis
+description: >
+  Standalone mitochondrial SNV analysis pipeline. Takes a genome-aligned BAM as input,
+  extracts MT reads, realigns to both standard and shifted MT references (GATK shifted-MT
+  strategy to reduce D-loop artifacts), and calls variants with GATK Mutect2 in
+  mitochondria-mode. Output is a normalized, PASS-filtered MT VCF ready for annotation
+  using the platform's built-in tools.
+  Can be used as a standalone workflow or to augment other pipelines that produce aligned BAMs.
+  Adapted from the mitochondrial branch of nf-core/raredisease v2.6.0.
+
+selected_requirements_configuration: Default
+requirements_configurations:
+  - name: Default
+    description: Standard MT analysis (16 GB memory, 8 CPUs)
+  - name: Large
+    description: For high-coverage data or whole-genome BAMs with deep MT coverage (32 GB memory)
+
+stages:
+
+  # ===========================================================
+  # STAGE 1: PREPARE MT DIRECTORIES
+  # Creates output dir, extracts MT FASTA, runs GATK ShiftFasta,
+  # builds BWA-MEM2 indices, creates PED file, writes result.env
+  # ===========================================================
+  - name: Prepare MT Directories
+    description: >
+      Create output directory, extract mitochondrial FASTA from the genome reference,
+      create shifted MT reference using GATK ShiftFasta, build BWA-MEM2 indices for
+      both normal and shifted MT references, and write shared parameters to result.env.
+    task_path: tasks/mito/prepare_mito_dirs.task.yaml
+    depends_on: []
+
+    task_parameters:
+      - name: sample_name
+        label: Sample Name
+        type: string
+        help: "Unique identifier for this sample. Used as prefix for all output files."
+
+      - name: base_output_folder
+        label: Output Folder
+        type: directory
+        supports_location_mode: 'no_append'
+        persist_key: "mitovar.base_output_folder"
+
+      - name: genome_bam
+        label: Genome-Aligned BAM
+        type: file
+        supports_location_mode: 'read_only'
+        pattern_match: ["*.bam", "*.cram"]
+        help: "BAM or CRAM file aligned to the nuclear genome. Mitochondrial reads will be extracted and realigned."
+
+      - name: ref_fasta
+        label: Reference Genome (FASTA)
+        type: file
+        supports_location_mode: 'read_only'
+        pattern_match: ["*.fa", "*.fasta"]
+        persist_key: "mitovar.ref_fasta"
+        help: "Human reference genome FASTA (GRCh38 or GRCh37). Must have a .fai index alongside it."
+
+      - name: genome_build
+        label: Genome Build
+        type: enum
+        choices: ["GRCh38", "GRCh37"]
+        value: "GRCh38"
+
+      - name: mito_name
+        label: MT Contig Name
+        type: string
+        value: "chrM"
+        help: "Mitochondrial contig name in the reference: 'chrM' for GRCh38, 'MT' for GRCh37/Ensembl."
+
+      - name: sex
+        label: Sample Sex
+        type: enum
+        choices: ["unknown", "male", "female"]
+        value: "unknown"
+
+      - name: phenotype
+        label: Phenotype
+        type: enum
+        choices: ["affected", "unaffected"]
+        value: "affected"
+
+  # ===========================================================
+  # STAGE 2: EXTRACT AND ALIGN MT READS
+  # (Reuses same task as main raredisease workflow)
+  # ===========================================================
+  - name: Extract and Align MT Reads
+    description: >
+      Extract chrM reads from the genome BAM, convert to FASTQ, align to both standard
+      and shifted MT references with BWA-MEM2, and mark duplicates. Optionally subsample
+      to a target depth to prevent Mutect2 slowdown.
+    task_path: tasks/mito/align_mito.task.yaml
+    depends_on:
+      - Prepare MT Directories
+
+    task_parameters:
+      - name: output_folder
+        label: Output Folder
+        type: stage
+        stage: Prepare MT Directories
+        stage_parameter_expression: "${output_folder}"
+
+      - name: sample_name
+        label: Sample Name
+        type: stage
+        stage: Prepare MT Directories
+        stage_parameter_expression: "${sample_name}"
+
+      - name: mito_name
+        label: MT Contig Name
+        type: stage
+        stage: Prepare MT Directories
+        stage_parameter_expression: "${mito_name}"
+
+      - name: genome_bam
+        label: Genome BAM
+        type: stage
+        stage: Prepare MT Directories
+        stage_parameter_expression: "${genome_bam}"
+
+      - name: mt_subsample_target_depth
+        label: MT Subsampling Target Depth
+        type: integer
+        value: "150"
+        help: "Target read depth for MT subsampling (0 = skip). High MT coverage can slow Mutect2."
+        group: "Advanced Options"
+
+  # ===========================================================
+  # STAGE 3: CALL MT SNVs
+  # (Reuses same task as main raredisease workflow)
+  # ===========================================================
+  - name: Call MT SNVs
+    description: >
+      Call mitochondrial SNVs using GATK Mutect2 in mitochondria-mode on both standard and
+      shifted MT alignments. Filter calls, liftover shifted variants back to standard coordinates,
+      merge and normalize the final MT VCF.
+    task_path: tasks/mito/call_mito_snvs.task.yaml
+    depends_on:
+      - Extract and Align MT Reads
+
+    task_parameters:
+      - name: output_folder
+        label: Output Folder
+        type: stage
+        stage: Prepare MT Directories
+        stage_parameter_expression: "${output_folder}"
+
+      - name: sample_name
+        label: Sample Name
+        type: stage
+        stage: Prepare MT Directories
+        stage_parameter_expression: "${sample_name}"
+
+      - name: mito_name
+        label: MT Contig Name
+        type: stage
+        stage: Prepare MT Directories
+        stage_parameter_expression: "${mito_name}"
+

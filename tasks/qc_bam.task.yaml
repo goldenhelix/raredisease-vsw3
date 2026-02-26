@@ -1,0 +1,244 @@
+name: BAM QC
+description: >
+  Performs BAM quality control: mosdepth for coverage statistics and D4 depth files,
+  Picard CollectMultipleMetrics for alignment/insert size/GC bias metrics, and qualimap
+  bamqc for comprehensive BAM statistics.
+
+auto_generate_session_for_account: "{workspaceBot}"
+
+parameters:
+  - name: sample_name
+    label: Sample Name
+    type: string
+
+  - name: output_folder
+    label: Output Folder
+    type: directory
+    supports_location_mode: 'no_append'
+
+  - name: ref_fasta
+    label: Reference Genome
+    type: file
+    supports_location_mode: 'read_only'
+
+agent_requirements:
+  cpu_cores: 4
+  memory_gb: 16
+
+alternative_agent_requirements:
+  Default:
+    cpu_cores: 4
+    memory_gb: 16
+    description: "Standard BAM QC (16 GB memory)"
+  Large:
+    cpu_cores: 8
+    memory_gb: 32
+    description: "For high-coverage or very large BAMs (32 GB memory)"
+
+steps:
+  # ---- Step 1: mosdepth coverage ----
+  - name: mosdepth_coverage
+    description: Calculate genome coverage with mosdepth
+    type: cmd
+    docker:
+      image: quay.io/biocontainers/mosdepth:0.3.8--hd299d5a_0
+    args:
+      - |- # shell
+        set -euo pipefail
+
+        STEP_START=$(date +%s)
+        log_dir="${output_folder}/logs"
+        mkdir -p "$log_dir"
+        log="${log_dir}/${sample_name}.qc_mosdepth.log"
+        > "$log"
+
+        input_bam="${output_folder}/${sample_name}_dedup.bam"
+        if [ ! -f "$input_bam" ]; then
+            echo "ERROR: BAM file not found: $input_bam"
+            exit 1
+        fi
+
+        echo "================================================"
+        echo "BAM QC - Step 1: mosdepth"
+        echo "================================================"
+        echo "Start:   $(date)"
+        echo "Sample:  $sample_name"
+        echo "Input:   $input_bam ($(du -sh "$input_bam" | cut -f1))"
+        echo "Output:  $output_folder"
+        echo "CPUs:    $AGENT_CPU_CORES"
+        echo "Memory:  ${AGENT_MEMORY_GB}GB"
+        echo "Log:     $log"
+        echo "================================================"
+
+        workdir="/scratch/${sample_name}_mosdepth_${RANDOM}"
+        mkdir -p "$workdir"
+        cd "$workdir"
+
+        cp "$input_bam" ./input.bam
+        cp "${input_bam}.bai" ./input.bam.bai
+
+        echo "Running mosdepth..."
+        mosdepth \
+            --threads "$AGENT_CPU_CORES" \
+            --quantize 0:1:5:25:50:150:500: \
+            "${sample_name}" \
+            ./input.bam >> "$log" 2>&1 \
+            || { echo "ERROR: mosdepth failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+
+        echo "mosdepth complete."
+        echo "Coverage summary:"
+        cat "${sample_name}.mosdepth.summary.txt"
+
+        cp "${sample_name}.mosdepth.summary.txt" "${output_folder}/${sample_name}.mosdepth.summary.txt"
+        cp "${sample_name}.mosdepth.quantized.bed.gz" "${output_folder}/${sample_name}.mosdepth.quantized.bed.gz" 2>/dev/null || true
+        cp "${sample_name}.mosdepth.per-base.d4" "${output_folder}/${sample_name}.mosdepth.per-base.d4" 2>/dev/null || true
+
+        cd /
+        rm -rf "$workdir"
+
+        STEP_END=$(date +%s)
+        elapsed=$(( STEP_END - STEP_START ))
+        echo "Step 1 complete in $(( elapsed / 60 ))m $(( elapsed % 60 ))s"
+
+  # ---- Step 2: Picard CollectMultipleMetrics ----
+  - name: picard_metrics
+    description: Collect alignment and insert size metrics with Picard
+    type: cmd
+    docker:
+      image: quay.io/biocontainers/picard:3.3.0--hdfd78af_0
+    args:
+      - |- # shell
+        set -euo pipefail
+
+        STEP_START=$(date +%s)
+        log_dir="${output_folder}/logs"
+        mkdir -p "$log_dir"
+        log="${log_dir}/${sample_name}.qc_picard.log"
+        > "$log"
+
+        input_bam="${output_folder}/${sample_name}_dedup.bam"
+        if [ ! -f "$input_bam" ]; then
+            echo "ERROR: BAM file not found: $input_bam"
+            exit 1
+        fi
+
+        echo "================================================"
+        echo "BAM QC - Step 2: Picard CollectMultipleMetrics"
+        echo "================================================"
+        echo "Start:   $(date)"
+        echo "Sample:  $sample_name"
+        echo "Input:   $input_bam ($(du -sh "$input_bam" | cut -f1))"
+        echo "Output:  $output_folder"
+        echo "CPUs:    $AGENT_CPU_CORES"
+        echo "Memory:  ${AGENT_MEMORY_GB}GB"
+        echo "Log:     $log"
+        echo "================================================"
+
+        workdir="/scratch/${sample_name}_picard_${RANDOM}"
+        mkdir -p "$workdir"
+        cd "$workdir"
+
+        cp "$input_bam" ./input.bam
+        cp "${input_bam}.bai" ./input.bam.bai
+        cp "$ref_fasta" ./ref.fasta
+        cp "${ref_fasta}.fai" ./ref.fasta.fai
+
+        picard_mem="$((AGENT_MEMORY_GB - 4))g"
+        echo "Picard memory: $picard_mem"
+
+        echo "Running Picard CollectMultipleMetrics..."
+        picard -Xmx"$picard_mem" CollectMultipleMetrics \
+            --INPUT ./input.bam \
+            --OUTPUT "${sample_name}.picard" \
+            --REFERENCE_SEQUENCE ./ref.fasta \
+            --PROGRAM CollectAlignmentSummaryMetrics \
+            --PROGRAM CollectInsertSizeMetrics \
+            --PROGRAM QualityScoreDistribution \
+            --PROGRAM MeanQualityByCycle \
+            --PROGRAM CollectBaseDistributionByCycle \
+            --TMP_DIR . >> "$log" 2>&1 \
+            || { echo "ERROR: Picard CollectMultipleMetrics failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+
+        echo "Picard metrics complete."
+
+        for f in ${sample_name}.picard.*; do
+            [ -f "$f" ] && cp "$f" "${output_folder}/$f"
+        done
+
+        cd /
+        rm -rf "$workdir"
+
+        STEP_END=$(date +%s)
+        elapsed=$(( STEP_END - STEP_START ))
+        echo "Step 2 complete in $(( elapsed / 60 ))m $(( elapsed % 60 ))s"
+
+  # ---- Qualimap (separate step, different container) ----
+  - name: qualimap_bamqc
+    description: Run qualimap bamqc for comprehensive BAM statistics
+    type: cmd
+    docker:
+      image: quay.io/biocontainers/qualimap:2.3--hdfd78af_0
+    args:
+      - |- # shell
+        set -euo pipefail
+
+        STEP_START=$(date +%s)
+        log_dir="${output_folder}/logs"
+        mkdir -p "$log_dir"
+        log="${log_dir}/${sample_name}.qc_qualimap.log"
+        > "$log"
+
+        input_bam="${output_folder}/${sample_name}_dedup.bam"
+        if [ ! -f "$input_bam" ]; then
+            echo "ERROR: BAM file not found: $input_bam"
+            exit 1
+        fi
+
+        echo "================================================"
+        echo "BAM QC - Step 3: qualimap bamqc"
+        echo "================================================"
+        echo "Start:   $(date)"
+        echo "Sample:  $sample_name"
+        echo "Input:   $input_bam ($(du -sh "$input_bam" | cut -f1))"
+        echo "Output:  ${output_folder}/${sample_name}.qualimap/"
+        echo "CPUs:    $AGENT_CPU_CORES"
+        echo "Memory:  ${AGENT_MEMORY_GB}GB"
+        echo "Log:     $log"
+        echo "================================================"
+
+        workdir="/scratch/${sample_name}_qualimap_${RANDOM}"
+        mkdir -p "$workdir"
+        cd "$workdir"
+
+        cp "$input_bam" ./input.bam
+        cp "${input_bam}.bai" ./input.bam.bai
+
+        echo "Running qualimap bamqc..."
+        qualimap bamqc \
+            -bam ./input.bam \
+            --outdir qualimap_report \
+            --outformat PDF:HTML \
+            -nt "$AGENT_CPU_CORES" \
+            --java-mem-size="${AGENT_MEMORY_GB}G" \
+            -c >> "$log" 2>&1 \
+            || { echo "ERROR: qualimap failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+
+        echo "qualimap complete."
+
+        # Copy qualimap report to output
+        if [ -d qualimap_report ]; then
+            mkdir -p "${output_folder}/${sample_name}.qualimap"
+            cp -r qualimap_report/* "${output_folder}/${sample_name}.qualimap/"
+            echo "Qualimap report: ${output_folder}/${sample_name}.qualimap/"
+        fi
+
+        cd /
+        rm -rf "$workdir"
+
+        STEP_END=$(date +%s)
+        elapsed=$(( STEP_END - STEP_START ))
+
+        echo "================================================"
+        echo "BAM QC COMPLETE"
+        echo "Step 3 complete in $(( elapsed / 60 ))m $(( elapsed % 60 ))s"
+        echo "================================================"

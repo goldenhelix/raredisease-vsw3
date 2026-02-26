@@ -1,0 +1,314 @@
+name: Call Nuclear SNVs
+description: >
+  Calls germline SNVs and small indels using DeepVariant (WGS model), then performs
+  single-sample joint genotyping with GLnexus (DeepVariant_unfiltered config), and
+  normalizes the output VCF (split multiallelics, remove duplicates). Excludes MT variants
+  from the nuclear VCF (MT calling is handled separately).
+
+auto_generate_session_for_account: "{workspaceBot}"
+
+parameters:
+  - name: sample_name
+    label: Sample Name
+    type: string
+
+  - name: output_folder
+    label: Output Folder
+    type: directory
+    supports_location_mode: 'no_append'
+
+  - name: ref_fasta
+    label: Reference Genome
+    type: file
+    supports_location_mode: 'read_only'
+
+  - name: genome_build
+    label: Genome Build
+    type: string
+    value: "GRCh38"
+
+  - name: mito_name
+    label: MT Contig Name
+    type: string
+    value: "chrM"
+    help: "MT contig name to EXCLUDE from the nuclear VCF (handled separately)."
+
+agent_requirements:
+  cpu_cores: 32
+  memory_gb: 64
+
+alternative_agent_requirements:
+  Default:
+    cpu_cores: 32
+    memory_gb: 64
+    description: "Standard WGS DeepVariant (64 GB memory)"
+  Large:
+    cpu_cores: 64
+    memory_gb: 128
+    description: "For high-coverage WGS (128 GB memory)"
+
+steps:
+  # ---- Step 1: DeepVariant (per-sample gVCF) ----
+  - name: deepvariant
+    description: Call variants with DeepVariant and produce per-sample gVCF
+    type: cmd
+    docker:
+      image: docker.io/google/deepvariant:1.8.0
+    args:
+      - |- # shell
+        set -euo pipefail
+
+        STEP_START=$(date +%s)
+        log_dir="${output_folder}/logs"
+        mkdir -p "$log_dir"
+        log="${log_dir}/${sample_name}.snvs_deepvariant.log"
+        > "$log"
+
+        input_bam="${output_folder}/${sample_name}_dedup.bam"
+        if [ ! -f "$input_bam" ]; then
+            echo "ERROR: BAM not found: $input_bam"
+            exit 1
+        fi
+
+        echo "================================================"
+        echo "CALL NUCLEAR SNVs - Step 1: DeepVariant"
+        echo "================================================"
+        echo "Start:   $(date)"
+        echo "Sample:  $sample_name"
+        echo "Input:   $input_bam ($(du -sh "$input_bam" | cut -f1))"
+        echo "Output:  ${output_folder}/${sample_name}.deepvariant.g.vcf.gz"
+        echo "CPUs:    $AGENT_CPU_CORES"
+        echo "Memory:  ${AGENT_MEMORY_GB}GB"
+        echo "Log:     $log"
+        echo "================================================"
+
+        workdir="/scratch/${sample_name}_deepvar_${RANDOM}"
+        mkdir -p "$workdir"
+        cd "$workdir"
+
+        echo "Copying inputs to scratch..."
+        cp "$input_bam" ./input.bam
+        cp "${input_bam}.bai" ./input.bam.bai
+        cp "$ref_fasta" ./ref.fasta
+        cp "${ref_fasta}.fai" ./ref.fasta.fai
+
+        # Look up sample sex from workspace sample catalog
+        echo "Querying sample catalog for sex of '$sample_name'..."
+        sex=$(gautil client catalog-export SampleCatalog Sample:eq:"$sample_name" --fields="Sex" 2>/dev/null | tail -n 1 | tr -d '\r\n\t ' || true)
+        if [ -z "$sex" ]; then
+            echo "Sex not found in catalog - defaulting to 'female' (conservative for haploid calling)."
+            sex="female"
+        else
+            echo "Sex from catalog: $sex"
+        fi
+
+        # Build haploid_contigs argument for males
+        haploid_arg=""
+        case "${sex,,}" in
+            male)
+                if [ "$genome_build" = "GRCh37" ]; then
+                    haploid_arg='--haploid_contigs="X,Y"'
+                else
+                    haploid_arg='--haploid_contigs="chrX,chrY"'
+                fi
+                echo "Male sample: enabling haploid contigs: $haploid_arg"
+                ;;
+        esac
+
+        # DeepVariant model type
+        model_type="WGS"
+
+        # Use absolute paths — DeepVariant's internal subprocesses may change CWD,
+        # causing relative paths like ./tmp to resolve incorrectly (leads to "multiple
+        # file patterns" error in postprocess_variants when num_shards > 1)
+        mkdir -p "${workdir}/tmp"
+
+        echo "Running DeepVariant (model: $model_type, shards: $AGENT_CPU_CORES)..."
+        /opt/deepvariant/bin/run_deepvariant \
+            --model_type="$model_type" \
+            --ref="${workdir}/ref.fasta" \
+            --reads="${workdir}/input.bam" \
+            --output_vcf="${workdir}/${sample_name}.deepvariant.vcf.gz" \
+            --output_gvcf="${workdir}/${sample_name}.deepvariant.g.vcf.gz" \
+            --intermediate_results_dir="${workdir}/tmp" \
+            --num_shards="$AGENT_CPU_CORES" \
+            $haploid_arg >> "$log" 2>&1 \
+            || { echo "ERROR: DeepVariant failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+
+        echo "DeepVariant complete."
+        echo "VCF variants: $(zcat "${workdir}/${sample_name}.deepvariant.vcf.gz" | grep -vc '^#' || true)"
+
+        # Copy gVCF for GLnexus (VCF is intermediate, gVCF is what GLnexus needs)
+        cp "${workdir}/${sample_name}.deepvariant.g.vcf.gz" "${output_folder}/${sample_name}.deepvariant.g.vcf.gz"
+        cp "${workdir}/${sample_name}.deepvariant.g.vcf.gz.tbi" "${output_folder}/${sample_name}.deepvariant.g.vcf.gz.tbi"
+
+        cd /
+        rm -rf "$workdir"
+
+        STEP_END=$(date +%s)
+        elapsed=$(( STEP_END - STEP_START ))
+        echo "Step 1 complete in $(( elapsed / 60 ))m $(( elapsed % 60 ))s (DeepVariant)."
+        echo "Output: ${output_folder}/${sample_name}.deepvariant.g.vcf.gz"
+
+  # ---- Step 2: GLnexus (joint-genotyping) ----
+  - name: glnexus
+    description: Joint-genotype gVCF with GLnexus, save BCF for normalization step
+    type: cmd
+    docker:
+      image: quay.io/biocontainers/glnexus:1.4.1--h40d77a6_0
+    args:
+      - |- # shell
+        set -euo pipefail
+
+        STEP_START=$(date +%s)
+        log_dir="${output_folder}/logs"
+        mkdir -p "$log_dir"
+        log="${log_dir}/${sample_name}.snvs_glnexus.log"
+        > "$log"
+
+        gvcf="${output_folder}/${sample_name}.deepvariant.g.vcf.gz"
+        if [ ! -f "$gvcf" ]; then
+            echo "ERROR: gVCF not found: $gvcf"
+            exit 1
+        fi
+
+        echo "================================================"
+        echo "CALL NUCLEAR SNVs - Step 2: GLnexus"
+        echo "================================================"
+        echo "Start:   $(date)"
+        echo "Sample:  $sample_name"
+        echo "Input:   $gvcf ($(du -sh "$gvcf" | cut -f1))"
+        echo "CPUs:    $AGENT_CPU_CORES"
+        echo "Memory:  ${AGENT_MEMORY_GB}GB"
+        echo "Log:     $log"
+        echo "================================================"
+
+        workdir="/scratch/${sample_name}_glnexus_${RANDOM}"
+        mkdir -p "$workdir"
+        cd "$workdir"
+
+        cp "$gvcf" ./input.g.vcf.gz
+        cp "${gvcf}.tbi" ./input.g.vcf.gz.tbi
+
+        # GLnexus memory in GB (leave 4 GB headroom)
+        glnexus_mem="$((AGENT_MEMORY_GB - 4))"
+
+        echo "Running GLnexus..."
+        glnexus_cli \
+            --threads "$AGENT_CPU_CORES" \
+            --mem-gbytes "$glnexus_mem" \
+            --config DeepVariant_unfiltered \
+            ./input.g.vcf.gz \
+            > ./joint.bcf 2>> "$log" \
+            || { echo "ERROR: GLnexus failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+
+        echo "GLnexus complete."
+
+        # Save BCF as temp; bcftools normalization done in next step (bcftools not in glnexus container)
+        cp ./joint.bcf "${output_folder}/${sample_name}._tmp_joint.bcf"
+
+        cd /
+        rm -rf "$workdir"
+
+        STEP_END=$(date +%s)
+        elapsed=$(( STEP_END - STEP_START ))
+        echo "Step 2 complete in $(( elapsed / 60 ))m $(( elapsed % 60 ))s (GLnexus). Normalizing in next step."
+
+  # ---- Step 2b: Normalize SNVs (base agent image has bcftools) ----
+  - name: normalize_snvs
+    description: Convert GLnexus BCF to VCF, normalize multiallelics, exclude MT
+    type: cmd
+    args:
+      - |- # shell
+        set -euo pipefail
+
+        STEP_START=$(date +%s)
+        log_dir="${output_folder}/logs"
+        mkdir -p "$log_dir"
+        log="${log_dir}/${sample_name}.snvs_normalize.log"
+        > "$log"
+
+        tmp_bcf="${output_folder}/${sample_name}._tmp_joint.bcf"
+        if [ ! -f "$tmp_bcf" ]; then
+            echo "ERROR: GLnexus BCF not found: $tmp_bcf"
+            exit 1
+        fi
+
+        echo "================================================"
+        echo "CALL NUCLEAR SNVs - Step 2b: Normalize"
+        echo "================================================"
+        echo "Start:   $(date)"
+        echo "Sample:  $sample_name"
+        echo "Output:  ${output_folder}/${sample_name}.snvs.vcf.gz"
+        echo "Log:     $log"
+        echo "================================================"
+
+        workdir="/scratch/${sample_name}_normalize_snvs_${RANDOM}"
+        mkdir -p "$workdir"
+        cd "$workdir"
+
+        cp "$tmp_bcf" ./joint.bcf
+
+        echo "Converting BCF to VCF..." 2>> "$log"
+        bcftools view ./joint.bcf \
+            --output-type z > ./joint.vcf.gz 2>> "$log" \
+            || { echo "ERROR: bcftools view (BCF→VCF) failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+        bcftools index -t ./joint.vcf.gz 2>> "$log"
+
+        echo "Normalizing: split multiallelics..." 2>> "$log"
+        bcftools norm \
+            --output-type z \
+            --multiallelics -both \
+            ./joint.vcf.gz \
+            > ./split.vcf.gz 2>> "$log" \
+            || { echo "ERROR: bcftools norm (split) failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+        bcftools index -t ./split.vcf.gz 2>> "$log"
+
+        echo "Normalizing: remove duplicates..." 2>> "$log"
+        bcftools norm \
+            --output-type z \
+            --rm-dup none \
+            ./split.vcf.gz \
+            > ./normalized.vcf.gz 2>> "$log" \
+            || { echo "ERROR: bcftools norm (rm-dup) failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+        bcftools index -t ./normalized.vcf.gz 2>> "$log"
+
+        echo "Removing MT variants (contig: $mito_name) from nuclear VCF..." 2>> "$log"
+        bcftools view \
+            --output-type z \
+            --targets "^${mito_name}" \
+            ./normalized.vcf.gz \
+            > ./${sample_name}.snvs.vcf.gz 2>> "$log" \
+            || { echo "ERROR: bcftools view (exclude MT) failed. Last 20 lines:"; tail -20 "$log"; exit 1; }
+        bcftools index -t ./${sample_name}.snvs.vcf.gz 2>> "$log"
+
+        snv_count=$(zcat ./${sample_name}.snvs.vcf.gz | grep -vc '^#' || true)
+        echo "Nuclear SNV variants: $snv_count"
+
+        cp ./${sample_name}.snvs.vcf.gz "${output_folder}/${sample_name}.snvs.vcf.gz"
+        cp ./${sample_name}.snvs.vcf.gz.tbi "${output_folder}/${sample_name}.snvs.vcf.gz.tbi"
+
+        # Register output with VSPipeline
+        python3 "${TASK_DIR}/vspipeline-resources/vspipeline_utilities.py" update-vspipeline-json \
+            --input_dir "$output_folder" \
+            --sample "$sample_name" \
+            --file "${output_folder}/${sample_name}.snvs.vcf.gz" \
+            --file_type multiverse \
+            --task_name snvs \
+            --scratch_dir "$workdir" || \
+            { echo "Warning: Failed to update vspipeline_inputs.json, continuing..."; }
+
+        # Remove temp BCF
+        rm -f "$tmp_bcf"
+
+        cd /
+        rm -rf "$workdir"
+
+        STEP_END=$(date +%s)
+        elapsed=$(( STEP_END - STEP_START ))
+
+        echo "================================================"
+        echo "CALL NUCLEAR SNVs COMPLETE"
+        echo "Step 2b complete in $(( elapsed / 60 ))m $(( elapsed % 60 ))s"
+        echo "Final VCF: ${output_folder}/${sample_name}.snvs.vcf.gz ($snv_count variants)"
+        echo "================================================"

@@ -1,0 +1,129 @@
+name: Prepare Directories
+description: >
+  Creates the output directory and writes shared parameters to result.env for
+  downstream stages. Genome build and MT contig name are inferred automatically
+  from the workspace assembly (GH_WORKSPACE_ASSEMBLY). If no reference FASTA is
+  provided, the workspace default reference path is used.
+
+auto_generate_session_for_account: "{workspaceBot}"
+
+parameters:
+  - name: input_folder
+    label: Input Folder (FASTQs)
+    type: directory
+    supports_location_mode: 'read_only'
+    help: "Folder containing FASTQ files. All files matching *_R1.f*q.gz will be processed as separate samples."
+
+  - name: folder_name
+    label: Output Folder Name
+    type: string
+    optional: true
+    help: "Name for the output subfolder. Defaults to the name of the input folder if not provided."
+
+  - name: base_output_folder
+    label: Output Folder
+    type: directory
+    supports_location_mode: 'no_append'
+    persist_key: "raredisease.base_output_folder"
+
+  - name: ref_fasta
+    label: Reference Genome (FASTA)
+    type: file
+    supports_location_mode: 'read_only'
+    optional: true
+    pattern_match: ["*.fa", "*.fasta", "*.fa.gz", "*.fasta.gz"]
+    persist_key: "raredisease.ref_fasta"
+    help: "Reference genome FASTA. If not provided, the workspace default reference is used (requires the Download Genomic Reference task to have been run first)."
+
+agent_requirements:
+  cpu_cores: 0
+  memory_gb: 0
+
+steps:
+  - name: prepare_directories
+    description: Create output directory and write shared parameters
+    type: cmd
+    args:
+      - |- # shell
+        set -euo pipefail
+
+        STEP_START=$(date +%s)
+
+        echo "================================================"
+        echo "PREPARE DIRECTORIES"
+        echo "================================================"
+        echo "Start:        $(date)"
+        echo "Input folder: $input_folder"
+        echo "================================================"
+
+        # If folder name is not provided, use the name of the input folder
+        if [ -z "${folder_name:-}" ]; then
+            folder_name=$(basename "$input_folder")
+        fi
+
+        # Create output directory
+        output_folder="$base_output_folder/$folder_name"
+        mkdir -p "$output_folder" || { echo "ERROR: Failed to create output directory"; exit 1; }
+
+        echo "Output folder: $output_folder"
+
+        # Warn if output directory is not empty
+        if [ "$(ls -A "$output_folder")" ]; then
+            echo "WARNING: The output directory '$output_folder' is not empty."
+        fi
+
+        # Select reference genome: use provided or fall back to workspace default
+        if [ -z "${ref_fasta:-}" ]; then
+            ref_fasta="${WORKSPACE_DIR}/${RESOURCES_PATH}/${REFERENCE_PATH}"
+            echo "No reference FASTA provided - using workspace default: $ref_fasta"
+            if [ ! -f "$ref_fasta" ]; then
+                echo "ERROR: Workspace default reference not found: $ref_fasta"
+                echo "Please run the 'Download Genomic Reference' task to download the reference."
+                exit 1
+            fi
+        fi
+
+        # Validate reference genome
+        if [ ! -f "$ref_fasta" ]; then
+            echo "ERROR: Reference FASTA not found: $ref_fasta"
+            exit 1
+        fi
+        if [ ! -f "${ref_fasta}.fai" ]; then
+            echo "ERROR: Reference FASTA index not found: ${ref_fasta}.fai"
+            echo "Run: samtools faidx $ref_fasta"
+            exit 1
+        fi
+
+        echo "Reference genome: $ref_fasta"
+
+        # Infer genome build and MT contig name from workspace assembly
+        case "${GH_WORKSPACE_ASSEMBLY:-}" in
+            GRCh_37*|GRCh37*)
+                genome_build="GRCh37"
+                mito_name="MT"
+                ;;
+            *)
+                genome_build="GRCh38"
+                mito_name="chrM"
+                ;;
+        esac
+
+        echo "Genome build:  $genome_build (GH_WORKSPACE_ASSEMBLY=${GH_WORKSPACE_ASSEMBLY:-not set})"
+        echo "MT contig:     $mito_name"
+
+        # Write shared parameters to result.env (relative paths)
+        output_folder_rel="${output_folder#$WORKSPACE_DIR/}"
+        ref_fasta_rel="${ref_fasta#$WORKSPACE_DIR/}"
+
+        echo "output_folder=${output_folder_rel}" > result.env
+        echo "ref_fasta=${ref_fasta_rel}" >> result.env
+        echo "genome_build=${genome_build}" >> result.env
+        echo "mito_name=${mito_name}" >> result.env
+
+        STEP_END=$(date +%s)
+        elapsed=$(( STEP_END - STEP_START ))
+        echo ""
+        echo "================================================"
+        echo "PREPARE DIRECTORIES COMPLETE"
+        echo "Step complete in $(( elapsed / 60 ))m $(( elapsed % 60 ))s"
+        echo "================================================"
