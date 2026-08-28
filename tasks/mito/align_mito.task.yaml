@@ -64,6 +64,11 @@ steps:
       - |- # shell
         set -euo pipefail
 
+        # Fail fast on truncated/corrupt sequence inputs. O(1) per file:
+        # reads the first 18 bytes and last 1 MiB, never the whole file.
+        source "$TASK_DIR/utils/validate_sequence_inputs.sh"
+        validate_sequence_inputs_csv "${genome_bam:-}"
+
         STEP_START=$(date +%s)
         log_dir="${output_folder}/logs"
         mkdir -p "$log_dir"
